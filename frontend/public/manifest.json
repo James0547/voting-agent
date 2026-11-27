@@ -1,0 +1,21 @@
+{
+    "name": "School Voting System",
+    "short_name": "Vote",
+    "description": "Secure online voting system for schools",
+    "start_url": "/",
+    "display": "standalone",
+    "background_color": "#ffffff",
+    "theme_color": "#3182ce",
+    "icons": [
+        {
+            "src": "/vt.png",
+            "sizes": "192x192",
+            "type": "image/png"
+        },
+        {
+            "src": "/vt.png",
+            "sizes": "512x512",
+            "type": "image/png"
+        }
+    ]
+}

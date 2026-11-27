@@ -1,0 +1,33 @@
+services:
+  # Backend Web Service (unchanged)
+  - type: web
+    name: voting-backend
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn api:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: PYTHON_VERSION
+        value: 3.9.13  # Corrected to your local version
+
+  # Frontend Static Site (key corrections)
+  - type: web
+    name: voting-frontend
+    runtime: static  # Keep this, it indicates a static site
+    plan: free
+    rootDir: frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist  # This field is valid for static sites, keep it
+    envVars:
+      - key: VITE_API_URL
+        sync: false
+    # routes should be at the same level as staticPublishPath, not nested inside envVars
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
