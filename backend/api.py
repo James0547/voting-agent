@@ -4,20 +4,31 @@ import base64
 import json
 import logging
 import hashlib
+import hmac
 import secrets
 from datetime import datetime
+from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from mangum import Mangum
-from sqlalchemy import create_engine, Column, Integer, String, DateTime, Boolean, Text, BigInteger
+from sqlalchemy import create_engine, Column, Integer, String, DateTime, Boolean, Text, func
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, rsa, padding
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.backends import default_backend
-from cryptography.exceptions import InvalidSignature
-import numpy as np
+from webauthn import (
+    base64url_to_bytes,
+    generate_authentication_options,
+    generate_registration_options,
+    options_to_json,
+    verify_authentication_response,
+    verify_registration_response,
+)
+from webauthn.helpers.structs import (
+    AuthenticatorAttachment,
+    AuthenticatorSelectionCriteria,
+    PublicKeyCredentialDescriptor,
+    ResidentKeyRequirement,
+    UserVerificationRequirement,
+)
 
 # ===== NEON DATABASE CONFIGURATION =====
 NEON_DATABASE_URL = "postgresql://neondb_owner:npg_F3Qo7xpadsWV@ep-wild-mouse-ap158ovg-pooler.c-7.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
@@ -94,7 +105,7 @@ class ElectionSettings(Base):
     voting_end = Column(DateTime, nullable=False)
     max_votes_per_voter = Column(Integer, default=1)
     require_fingerprint = Column(Boolean, default=True)
-    require_face = Column(Boolean, default=True)
+    require_face = Column(Boolean, default=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 class AuditLog(Base):
@@ -118,6 +129,11 @@ app = FastAPI(title="School Voting System API", version="4.3.0")
 
 # ===== CORS Middleware =====
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:5173")
+WEBAUTHN_ORIGIN = os.environ.get("WEBAUTHN_ORIGIN", FRONTEND_URL.rstrip("/"))
+WEBAUTHN_RP_ID = os.environ.get(
+    "WEBAUTHN_RP_ID",
+    urlparse(WEBAUTHN_ORIGIN).hostname or "localhost"
+)
 allowed_origins = [
     "http://localhost:5173",
     "http://localhost:5174",
@@ -159,111 +175,8 @@ def log_audit(action: str, voter_id: str = None, details: str = None, ip: str = 
     except Exception as e:
         logger.error(f"Audit log error: {e}")
 
-# ===== CRYPTOGRAPHIC FUNCTIONS =====
-def generate_challenge() -> str:
-    return base64.urlsafe_b64encode(os.urandom(32)).decode('utf-8').rstrip('=')
-
-def hash_fingerprint_data(data: str) -> str:
-    return hashlib.sha256(data.encode()).hexdigest()
-
-def parse_public_key(public_key_pem: str):
-    try:
-        if "-----BEGIN" in public_key_pem:
-            return serialization.load_pem_public_key(
-                public_key_pem.encode('utf-8'),
-                backend=default_backend()
-            )
-        else:
-            return serialization.load_der_public_key(
-                base64.b64decode(public_key_pem),
-                backend=default_backend()
-            )
-    except Exception as e:
-        logger.error(f"Failed to parse public key: {e}")
-        raise HTTPException(400, "Invalid public key format")
-
-def verify_signature_with_public_key(public_key_pem: str, signature_b64: str, data: str) -> bool:
-    try:
-        public_key = parse_public_key(public_key_pem)
-        signature = base64.b64decode(signature_b64)
-        data_bytes = data.encode('utf-8')
-
-        if isinstance(public_key, rsa.RSAPublicKey):
-            try:
-                public_key.verify(
-                    signature,
-                    data_bytes,
-                    padding.PSS(
-                        mgf=padding.MGF1(hashes.SHA256()),
-                        salt_length=padding.PSS.MAX_LENGTH
-                    ),
-                    hashes.SHA256()
-                )
-                return True
-            except InvalidSignature:
-                return False
-        elif isinstance(public_key, ec.EllipticCurvePublicKey):
-            try:
-                public_key.verify(
-                    signature,
-                    data_bytes,
-                    ec.ECDSA(hashes.SHA256())
-                )
-                return True
-            except InvalidSignature:
-                return False
-        else:
-            logger.error(f"Unsupported key type: {type(public_key)}")
-            return False
-    except Exception as e:
-        logger.error(f"Signature verification error: {e}")
-        return False
-
-def generate_fingerprint_challenge(voter_id: str) -> dict:
-    challenge = generate_challenge()
-    if not hasattr(app, 'challenges'):
-        app.challenges = {}
-
-    app.challenges[f"fp_{voter_id}"] = {
-        "challenge": challenge,
-        "timestamp": datetime.utcnow().timestamp(),
-        "used": False
-    }
-
-    return {
-        "challenge": challenge,
-        "voter_id": voter_id,
-        "timestamp": datetime.utcnow().isoformat()
-    }
-
-def verify_fingerprint_challenge(voter_id: str, challenge: str, signature: str) -> bool:
-    if not hasattr(app, 'challenges'):
-        return False
-
-    key = f"fp_{voter_id}"
-    if key not in app.challenges:
-        return False
-
-    stored = app.challenges[key]
-
-    if stored.get("used", False):
-        logger.warning(f"Challenge already used for voter {voter_id}")
-        return False
-
-    elapsed = datetime.utcnow().timestamp() - stored["timestamp"]
-    if elapsed > 300:
-        logger.warning(f"Challenge expired for voter {voter_id}")
-        return False
-
-    if stored["challenge"] != challenge:
-        logger.warning(f"Challenge mismatch for voter {voter_id}")
-        return False
-
-    app.challenges[key]["used"] = True
-    return True
-
-# ===== SIMPLIFIED FACE RECOGNITION =====
-def get_face_embedding_simple(image_base64: str) -> list:
+# ===== Duplicate Capture Detection (Not Face Recognition) =====
+def get_face_capture_fingerprint(image_base64: str) -> list:
     try:
         if image_base64.startswith("data:image"):
             image_base64 = image_base64.split(",")[-1]
@@ -285,27 +198,51 @@ def get_face_embedding_simple(image_base64: str) -> list:
         logger.error(f"Face embedding error: {e}")
         raise HTTPException(400, f"Face processing failed: {str(e)}")
 
-def get_face_embedding(image_base64: str) -> list:
-    return get_face_embedding_simple(image_base64)
+def encode_base64url(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
 
-def verify_face(stored_embedding: list, selfie_base64: str, threshold=0.6) -> bool:
+def get_passkey_data(voter: Voter) -> dict:
+    if voter.fingerprint_key_type != "webauthn" or not voter.fingerprint_public_key or not voter.fingerprint_hash:
+        raise HTTPException(400, "No device passkey is enrolled for this voter.")
     try:
-        current_embedding = get_face_embedding(selfie_base64)
+        passkey = json.loads(voter.fingerprint_public_key)
+        return {
+            "credential_id": base64url_to_bytes(voter.fingerprint_hash),
+            "public_key": base64url_to_bytes(passkey["public_key"]),
+            "sign_count": int(passkey["sign_count"]),
+        }
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as e:
+        logger.error(f"Invalid stored passkey for voter {voter.voter_id}: {e}")
+        raise HTTPException(500, "The registered passkey data is invalid.")
 
-        if not current_embedding:
-            return False
+def challenge_store() -> dict:
+    if not hasattr(app, "passkey_challenges"):
+        app.passkey_challenges = {}
+    return app.passkey_challenges
 
-        stored_array = np.array(stored_embedding)
-        current_array = np.array(current_embedding)
-        distance = np.linalg.norm(stored_array - current_array)
+def verified_voter_store() -> dict:
+    if not hasattr(app, "verified_voters"):
+        app.verified_voters = {}
+    return app.verified_voters
 
-        logger.info(f"Face verification distance: {distance:.4f} (threshold: {threshold})")
+def require_admin_password(request: Request) -> None:
+    expected_password = os.environ.get("ADMIN_PASSWORD")
+    if not expected_password:
+        raise HTTPException(503, "Admin credential viewing is disabled until ADMIN_PASSWORD is configured.")
+    supplied_password = request.headers.get("X-Admin-Password", "")
+    if not hmac.compare_digest(supplied_password, expected_password):
+        raise HTTPException(403, "Admin password is incorrect.")
 
-        return distance < 0.6
-
-    except Exception as e:
-        logger.error(f"Face verification error: {e}")
-        return False
+def discard_expired_passkey_challenges() -> None:
+    now = datetime.utcnow().timestamp()
+    store = challenge_store()
+    for token, item in list(store.items()):
+        if item["expires_at"] < now:
+            del store[token]
+    verified = verified_voter_store()
+    for token, item in list(verified.items()):
+        if item["expires_at"] < now:
+            del verified[token]
 
 # ===== ENDPOINTS =====
 
@@ -316,7 +253,7 @@ def health_check():
         "version": "3.0.0",
         "timestamp": datetime.utcnow().isoformat(),
         "database": "neon_postgresql",
-        "face_recognition": "simplified"
+        "face_recognition": "registration photo only"
     }
 
 @app.get("/api/settings")
@@ -328,7 +265,7 @@ def get_settings(db: Session = Depends(get_db)):
             "voting_end": None,
             "max_votes_per_voter": 1,
             "require_fingerprint": True,
-            "require_face": True,
+            "require_face": False,
             "is_configured": False
         }
     return {
@@ -336,7 +273,7 @@ def get_settings(db: Session = Depends(get_db)):
         "voting_end": settings.voting_end.isoformat(),
         "max_votes_per_voter": settings.max_votes_per_voter,
         "require_fingerprint": settings.require_fingerprint,
-        "require_face": settings.require_face,
+        "require_face": False,
         "is_configured": True
     }
 
@@ -358,6 +295,7 @@ async def set_settings(request: Request, db: Session = Depends(get_db)):
         settings.voting_start = datetime.fromisoformat(start_str.replace('Z', '+00:00'))
         settings.voting_end = datetime.fromisoformat(end_str.replace('Z', '+00:00'))
         settings.max_votes_per_voter = max_votes
+        settings.require_face = False
         db.add(settings)
         db.commit()
 
@@ -369,61 +307,136 @@ async def set_settings(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(400, f"Failed to set settings: {str(e)}")
 
 # ===== Voter Endpoints =====
+@app.post("/api/admin/voter/passkey-options")
+async def get_voter_passkey_registration_options(request: Request):
+    data = await request.json()
+    name = str(data.get("name", "")).strip()
+    if not name:
+        raise HTTPException(400, "Voter name is required.")
+
+    discard_expired_passkey_challenges()
+    registration_id = secrets.token_urlsafe(24)
+    user_id = secrets.token_urlsafe(32)
+    options = generate_registration_options(
+        rp_id=WEBAUTHN_RP_ID,
+        rp_name="School Voting System",
+        user_id=user_id,
+        user_name=registration_id,
+        user_display_name=name,
+        authenticator_selection=AuthenticatorSelectionCriteria(
+            authenticator_attachment=AuthenticatorAttachment.PLATFORM,
+            resident_key=ResidentKeyRequirement.PREFERRED,
+            user_verification=UserVerificationRequirement.REQUIRED,
+        ),
+    )
+    challenge_store()[registration_id] = {
+        "type": "registration",
+        "challenge": options.challenge,
+        "expires_at": datetime.utcnow().timestamp() + 300,
+    }
+    return {
+        "registration_id": registration_id,
+        "options": json.loads(options_to_json(options)),
+    }
+
 @app.post("/api/admin/voter")
 async def register_voter(request: Request, db: Session = Depends(get_db)):
     try:
         data = await request.json()
-        name = data.get("name")
+        name = str(data.get("name", "")).strip()
         face_image = data.get("face_image")
-        public_key_pem = data.get("public_key")
+        registration_id = data.get("registration_id")
+        credential = data.get("passkey_response")
         ip = request.client.host
 
-        if not name or not face_image:
-            raise HTTPException(400, "Name and face image are required")
+        if (
+            not name
+            or not face_image
+            or not isinstance(registration_id, str)
+            or not isinstance(credential, dict)
+        ):
+            raise HTTPException(400, "Name, face photo, and device passkey are required.")
 
-        existing = db.query(Voter).filter(Voter.full_name == name).first()
+        existing = db.query(Voter).filter(func.lower(Voter.full_name) == name.lower()).first()
+        if existing and existing.fingerprint_key_type == "webauthn":
+            raise HTTPException(400, f"Voter '{name}' is already registered.")
+        if existing and (existing.has_voted or db.query(Vote).filter(Vote.voter_id == existing.voter_id).first()):
+            raise HTTPException(400, "A voter who has already voted cannot be registered again.")
+
+        embedding = get_face_capture_fingerprint(face_image)
+        duplicate_face = db.query(Voter).filter(Voter.face_embedding == json.dumps(embedding)).first()
+        if duplicate_face and (not existing or duplicate_face.id != existing.id):
+            raise HTTPException(400, "This exact face capture has already been registered. Retake the photo.")
+
+        pending = challenge_store().get(registration_id)
+        if not pending or pending.get("type") != "registration" or pending["expires_at"] < datetime.utcnow().timestamp():
+            raise HTTPException(400, "Passkey setup expired. Please start registration again.")
+        try:
+            verification = verify_registration_response(
+                credential=credential,
+                expected_challenge=pending["challenge"],
+                expected_origin=WEBAUTHN_ORIGIN,
+                expected_rp_id=WEBAUTHN_RP_ID,
+                require_user_verification=True,
+            )
+        except Exception as e:
+            logger.warning(f"Passkey enrollment failed: {e}")
+            raise HTTPException(
+                400,
+                "Device verification failed. Use an available platform biometric or device screen lock and try again."
+            )
+
+        credential_id = encode_base64url(verification.credential_id)
+        if db.query(Voter).filter(Voter.fingerprint_hash == credential_id).first():
+            raise HTTPException(400, "This device passkey is already registered.")
+
         if existing:
-            raise HTTPException(400, f"Voter '{name}' already registered with ID: {existing.voter_id}")
+            voter = existing
+            voter_number = int(voter.voter_id.split("-")[-1])
+            voter_pin = voter.voter_pin or generate_user_pin()
+            status = "reenrolled"
+        else:
+            voter_count = db.query(Voter).count()
+            voter_number = voter_count + 1
+            voter_id = generate_voter_id(voter_number)
+            voter_pin = generate_user_pin()
+            voter = Voter(
+                voter_id=voter_id,
+                full_name=name,
+                face_embedding=json.dumps(embedding),
+                face_image=face_image,
+                voter_pin=voter_pin,
+            )
+            status = "registered"
 
-        embedding = get_face_embedding(face_image)
-
-        voter_count = db.query(Voter).count()
-        voter_number = voter_count + 1
-        voter_id = generate_voter_id(voter_number)
-        voter_pin = generate_user_pin()
-
-        voter = Voter(
-            voter_id=voter_id,
-            full_name=name.strip(),
-            face_embedding=json.dumps(embedding),
-            face_image=face_image,
-            voter_pin=voter_pin
-        )
-
-        if public_key_pem:
-            try:
-                parse_public_key(public_key_pem)
-                voter.fingerprint_public_key = public_key_pem
-                voter.fingerprint_key_type = "ec"
-                voter.fingerprint_enrolled_at = datetime.utcnow()
-            except Exception as e:
-                logger.warning(f"Public key not enrolled at registration: {e}")
-
+        voter.full_name = name
+        voter.face_embedding = json.dumps(embedding)
+        voter.face_image = face_image
+        voter.voter_pin = voter_pin
+        voter.fingerprint_public_key = json.dumps({
+            "public_key": encode_base64url(verification.credential_public_key),
+            "sign_count": verification.sign_count,
+        })
+        voter.fingerprint_key_type = "webauthn"
+        voter.fingerprint_hash = credential_id
+        voter.fingerprint_enrolled_at = datetime.utcnow()
         db.add(voter)
         db.commit()
         db.refresh(voter)
+        challenge_store().pop(registration_id, None)
 
-        log_audit("VOTER_REGISTERED", voter_id=voter_id, details=f"Name: {name}", ip=ip, db=db)
-        logger.info(f"Voter registered: {voter.full_name} (ID: {voter.voter_id})")
+        audit_action = "VOTER_REENROLLED" if status == "reenrolled" else "VOTER_REGISTERED"
+        log_audit(audit_action, voter_id=voter.voter_id, details=f"Name: {name}", ip=ip, db=db)
+        logger.info(f"Voter {status}: {voter.full_name} (ID: {voter.voter_id})")
 
         return {
             "voter_id": voter.voter_id,
             "voter_number": voter_number,
             "voter_pin": voter_pin,
-            "status": "registered",
+            "status": status,
             "name": voter.full_name,
-            "fingerprint_enrolled": voter.fingerprint_public_key is not None,
-            "message": f"Voter '{name}' registered!\nVoter ID: {voter_id}\nPIN: {voter_pin}"
+            "fingerprint_enrolled": True,
+            "message": f"Voter '{name}' {status}!\nVoter ID: {voter.voter_id}\nPIN: {voter_pin}"
         }
     except HTTPException:
         raise
@@ -440,14 +453,15 @@ def get_all_voters(db: Session = Depends(get_db)):
             "name": v.full_name,
             "has_voted": v.has_voted,
             "registered_at": v.registered_at.isoformat(),
-            "fingerprint_enrolled": v.fingerprint_public_key is not None,
+            "fingerprint_enrolled": v.fingerprint_key_type == "webauthn",
             "has_pin": v.voter_pin is not None
         }
         for v in voters
     ]
 
 @app.get("/api/admin/voters/{voter_id}")
-def get_voter(voter_id: str, db: Session = Depends(get_db)):
+def get_voter(voter_id: str, request: Request, db: Session = Depends(get_db)):
+    require_admin_password(request)
     voter = db.query(Voter).filter(Voter.voter_id == voter_id).first()
     if not voter:
         raise HTTPException(404, "Voter not found")
@@ -457,248 +471,164 @@ def get_voter(voter_id: str, db: Session = Depends(get_db)):
         "has_voted": voter.has_voted,
         "face_image": voter.face_image,
         "registered_at": voter.registered_at.isoformat(),
-        "fingerprint_enrolled": voter.fingerprint_public_key is not None,
-        "has_pin": voter.voter_pin is not None
+        "fingerprint_enrolled": voter.fingerprint_key_type == "webauthn",
+        "voter_pin": voter.voter_pin
     }
 
-# ===== Fingerprint Enrollment =====
-@app.post("/api/mobile/enroll")
-async def enroll_fingerprint(request: Request, db: Session = Depends(get_db)):
-    try:
-        data = await request.json()
-        voter_id = data.get("voter_id")
-        public_key_pem = data.get("public_key")
-        key_type = data.get("key_type", "ec")
-        fingerprint_hash = data.get("fingerprint_hash")
-
-        if not voter_id or not public_key_pem:
-            raise HTTPException(400, "Voter ID and public key are required")
-
-        try:
-            parse_public_key(public_key_pem)
-        except Exception:
-            raise HTTPException(400, "Invalid public key format. Please use PEM format.")
-
-        voter = db.query(Voter).filter(Voter.voter_id == voter_id).first()
-        if not voter:
-            raise HTTPException(404, "Voter not found")
-
-        voter.fingerprint_public_key = public_key_pem
-        voter.fingerprint_key_type = key_type
-        voter.fingerprint_hash = fingerprint_hash
-        voter.fingerprint_enrolled_at = datetime.utcnow()
-        db.commit()
-
-        log_audit("FINGERPRINT_ENROLLED", voter_id=voter_id, db=db)
-        logger.info(f"Fingerprint enrolled for voter ID: {voter_id}")
-
-        return {
-            "status": "fingerprint enrolled",
-            "voter_id": voter.voter_id,
-            "key_type": key_type,
-            "enrolled_at": voter.fingerprint_enrolled_at.isoformat()
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Fingerprint enrollment error: {e}")
-        raise HTTPException(400, f"Enrollment failed: {str(e)}")
-
-@app.get("/api/auth/challenge/{voter_id}")
-def get_challenge(voter_id: str, db: Session = Depends(get_db)):
+# ===== Passkey Verification and Voting =====
+@app.post("/api/auth/passkey-options")
+async def get_voter_passkey_authentication_options(request: Request, db: Session = Depends(get_db)):
+    data = await request.json()
+    voter_id = str(data.get("voter_id", "")).strip().upper()
+    voter_pin = str(data.get("voter_pin", "")).strip()
     voter = db.query(Voter).filter(Voter.voter_id == voter_id).first()
-    if not voter:
-        raise HTTPException(404, "Voter not found")
+    if not voter or not voter.voter_pin or voter.voter_pin != voter_pin:
+        raise HTTPException(403, "Voter ID or PIN is incorrect.")
+    if voter.has_voted or db.query(Vote).filter(Vote.voter_id == voter.voter_id).first():
+        raise HTTPException(403, "This voter has already voted.")
+    passkey = get_passkey_data(voter)
 
-    if not voter.fingerprint_public_key:
-        raise HTTPException(400, "Fingerprint not enrolled for this voter")
+    discard_expired_passkey_challenges()
+    challenge_id = secrets.token_urlsafe(24)
+    options = generate_authentication_options(
+        rp_id=WEBAUTHN_RP_ID,
+        allow_credentials=[
+            PublicKeyCredentialDescriptor(id=passkey["credential_id"])
+        ],
+        user_verification=UserVerificationRequirement.REQUIRED,
+    )
+    challenge_store()[challenge_id] = {
+        "type": "authentication",
+        "voter_id": voter.voter_id,
+        "challenge": options.challenge,
+        "expires_at": datetime.utcnow().timestamp() + 300,
+    }
+    return {
+        "challenge_id": challenge_id,
+        "options": json.loads(options_to_json(options)),
+    }
 
-    challenge_data = generate_fingerprint_challenge(voter_id)
-    return challenge_data
-
-# ===== VERIFY VOTER (fixed) =====
 @app.post("/api/auth/verify")
 async def verify_voter(request: Request, db: Session = Depends(get_db)):
+    data = await request.json()
+    voter_id = str(data.get("voter_id", "")).strip().upper()
+    voter_pin = str(data.get("voter_pin", "")).strip()
+    challenge_id = data.get("challenge_id")
+    credential = data.get("credential")
+    ip = request.client.host
+    if not isinstance(challenge_id, str) or not isinstance(credential, dict):
+        raise HTTPException(400, "A valid passkey challenge and response are required.")
+    pending = challenge_store().get(challenge_id)
+
+    if not pending or pending.get("type") != "authentication" or pending["expires_at"] < datetime.utcnow().timestamp():
+        raise HTTPException(400, "Passkey check expired. Please try again.")
+    if pending["voter_id"] != voter_id or not credential:
+        raise HTTPException(400, "Passkey response does not match this voter.")
+
+    voter = db.query(Voter).filter(Voter.voter_id == voter_id).first()
+    if not voter or not voter.voter_pin or voter.voter_pin != voter_pin:
+        raise HTTPException(403, "Voter ID or PIN is incorrect.")
+    if voter.has_voted or db.query(Vote).filter(Vote.voter_id == voter.voter_id).first():
+        log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Already voted", ip=ip, db=db)
+        raise HTTPException(403, "This voter has already voted.")
+
+    passkey = get_passkey_data(voter)
+    if credential.get("id") != encode_base64url(passkey["credential_id"]):
+        log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Passkey credential mismatch", ip=ip, db=db)
+        raise HTTPException(403, "This device passkey is not registered to this voter.")
     try:
-        data = await request.json()
-        voter_id = data.get("voter_id")
-        challenge = data.get("challenge")
-        signature = data.get("signature")
-        selfie = data.get("selfie")
-        fingerprint_hash = data.get("fingerprint_hash")
-        voter_pin = data.get("voter_pin")
-        ip = request.client.host
-
-        # CHANGED: selfie is now optional here (full face check happens at vote time)
-        if not all([voter_id, challenge, signature]):
-            raise HTTPException(400, "Voter ID, challenge, and signature are required")
-
-        voter = db.query(Voter).filter(Voter.voter_id == voter_id).first()
-        if not voter:
-            log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Voter not found", ip=ip, db=db)
-            raise HTTPException(403, "Unregistered voter")
-
-        if voter.has_voted:
-            log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Already voted", ip=ip, db=db)
-            raise HTTPException(403, "You have already voted and cannot vote again")
-
-        # CHANGED: PIN is now REQUIRED if the voter has one
-        if voter.voter_pin:
-            if not voter_pin or voter.voter_pin != voter_pin:
-                log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Invalid/missing PIN", ip=ip, db=db)
-                raise HTTPException(403, "Invalid PIN. Please enter your 6-digit PIN.")
-
-        if not voter.fingerprint_public_key:
-            raise HTTPException(400, "Fingerprint not enrolled. Please enroll your fingerprint first.")
-
-        if not verify_fingerprint_challenge(voter_id, challenge, signature):
-            log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Invalid challenge", ip=ip, db=db)
-            raise HTTPException(403, "Invalid or expired challenge")
-
-        if not verify_signature_with_public_key(
-            voter.fingerprint_public_key,
-            signature,
-            challenge
-        ):
-            log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Invalid fingerprint", ip=ip, db=db)
-            raise HTTPException(403, "Fingerprint verification failed")
-
-        if voter.fingerprint_hash and fingerprint_hash:
-            if voter.fingerprint_hash != fingerprint_hash:
-                log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Fingerprint hash mismatch", ip=ip, db=db)
-                raise HTTPException(403, "Fingerprint does not match enrolled fingerprint")
-
-        # CHANGED: face verification only if a real selfie is provided (skip 'placeholder')
-        if selfie and selfie != 'placeholder':
-            stored_embedding = json.loads(voter.face_embedding)
-            face_valid = verify_face(stored_embedding, selfie, threshold=0.6)
-            if not face_valid:
-                log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Face verification failed", ip=ip, db=db)
-                raise HTTPException(403, "Face verification failed. Please ensure proper lighting and clear photo.")
-
-        log_audit("VERIFICATION_SUCCESS", voter_id=voter_id, details="Identity verified", ip=ip, db=db)
-        logger.info(f"✅ Voter verified: {voter.full_name} (ID: {voter_id})")
-
-        return {
-            "verified": True,
-            "voter_id": voter.voter_id,
-            "voter_name": voter.full_name,
-            "has_voted": voter.has_voted,
-            "message": "Identity verified successfully! You can now vote."
-        }
-    except HTTPException:
-        raise
+        verification = verify_authentication_response(
+            credential=credential,
+            expected_challenge=pending["challenge"],
+            expected_origin=WEBAUTHN_ORIGIN,
+            expected_rp_id=WEBAUTHN_RP_ID,
+            credential_public_key=passkey["public_key"],
+            credential_current_sign_count=passkey["sign_count"],
+            require_user_verification=True,
+        )
     except Exception as e:
-        logger.error(f"Verification error: {e}")
-        raise HTTPException(400, f"Verification failed: {str(e)}")
+        logger.warning(f"Passkey authentication failed for {voter_id}: {e}")
+        log_audit("VERIFICATION_FAILED", voter_id=voter_id, details="Device verification failed", ip=ip, db=db)
+        raise HTTPException(
+            403,
+            "Device verification failed. Use the same registered device passkey and try again."
+        )
 
-# ===== CAST VOTE (fixed) =====
+    stored_passkey = json.loads(voter.fingerprint_public_key)
+    stored_passkey["sign_count"] = verification.new_sign_count
+    voter.fingerprint_public_key = json.dumps(stored_passkey)
+    db.commit()
+    challenge_store().pop(challenge_id, None)
+
+    voting_token = secrets.token_urlsafe(32)
+    verified_voter_store()[voting_token] = {
+        "voter_id": voter.voter_id,
+        "expires_at": datetime.utcnow().timestamp() + 600,
+    }
+    log_audit("VERIFICATION_SUCCESS", voter_id=voter_id, details="Passkey identity verified", ip=ip, db=db)
+    return {
+        "verified": True,
+        "voter_id": voter.voter_id,
+        "voter_name": voter.full_name,
+        "voter_pin": voter.voter_pin,
+        "face_image": voter.face_image,
+        "has_voted": voter.has_voted,
+        "verification_token": voting_token,
+        "message": "Device verification succeeded.",
+    }
+
 @app.post("/api/auth/vote")
 async def cast_vote(request: Request, db: Session = Depends(get_db)):
-    try:
-        data = await request.json()
-        voter_id = data.get("voter_id")
-        candidate_id = data.get("candidate_id")
-        challenge = data.get("challenge")
-        signature = data.get("signature")
-        selfie = data.get("selfie")
-        fingerprint_hash = data.get("fingerprint_hash")
-        voter_pin = data.get("voter_pin")
-        ip = request.client.host
+    data = await request.json()
+    voter_id = str(data.get("voter_id", "")).strip().upper()
+    candidate_id = data.get("candidate_id")
+    voting_token = data.get("verification_token")
+    ip = request.client.host
+    if not isinstance(voting_token, str):
+        raise HTTPException(403, "Your verified voting session expired. Please verify again.")
+    verified = verified_voter_store().get(voting_token)
+    if not verified or verified["voter_id"] != voter_id or verified["expires_at"] < datetime.utcnow().timestamp():
+        raise HTTPException(403, "Your verified voting session expired. Please verify again.")
 
-        if not all([voter_id, candidate_id, challenge, signature, selfie]):
-            raise HTTPException(400, "All fields are required")
+    settings = db.query(ElectionSettings).first()
+    if not settings:
+        raise HTTPException(400, "Election settings not configured. Please set election timer first.")
+    now = datetime.utcnow()
+    if now < settings.voting_start:
+        raise HTTPException(403, f"Election has not started yet. Starts at {settings.voting_start}")
+    if now > settings.voting_end:
+        raise HTTPException(403, f"Election has ended. Ended at {settings.voting_end}")
 
-        settings = db.query(ElectionSettings).first()
-        if not settings:
-            raise HTTPException(400, "Election settings not configured. Please set election timer first.")
+    voter = db.query(Voter).filter(Voter.voter_id == voter_id).with_for_update().first()
+    existing_vote = db.query(Vote).filter(Vote.voter_id == voter_id).first()
+    if not voter or voter.has_voted or existing_vote:
+        raise HTTPException(403, "This voter is not eligible to vote again.")
+    candidate = db.query(Candidate).filter(Candidate.candidate_id == candidate_id).first()
+    if not candidate:
+        raise HTTPException(404, "Candidate not found.")
 
-        now = datetime.utcnow()
-        if now < settings.voting_start:
-            raise HTTPException(403, f"Election has not started yet. Starts at {settings.voting_start}")
-        if now > settings.voting_end:
-            raise HTTPException(403, f"Election has ended. Ended at {settings.voting_end}")
+    transaction_id = generate_transaction_id()
+    db.add(Vote(
+        voter_id=voter_id,
+        candidate_id=candidate_id,
+        voter_fingerprint_hash=voter.fingerprint_hash,
+        transaction_id=transaction_id,
+    ))
+    voter.has_voted = True
+    db.commit()
+    verified_voter_store().pop(voting_token, None)
 
-        voter = db.query(Voter).filter(Voter.voter_id == voter_id).first()
-        if not voter:
-            log_audit("VOTE_FAILED", voter_id=voter_id, details="Voter not found", ip=ip, db=db)
-            raise HTTPException(403, "Unregistered voter")
-
-        if voter.has_voted:
-            log_audit("VOTE_FAILED", voter_id=voter_id, details="Already voted", ip=ip, db=db)
-            raise HTTPException(403, "You have already voted and cannot vote again")
-
-        # CHANGED: PIN is now REQUIRED if the voter has one
-        if voter.voter_pin:
-            if not voter_pin or voter.voter_pin != voter_pin:
-                log_audit("VOTE_FAILED", voter_id=voter_id, details="Invalid/missing PIN", ip=ip, db=db)
-                raise HTTPException(403, "Invalid PIN. Please enter your 6-digit PIN.")
-
-        if not voter.fingerprint_public_key:
-            raise HTTPException(400, "Fingerprint not enrolled")
-
-        if not verify_fingerprint_challenge(voter_id, challenge, signature):
-            log_audit("VOTE_FAILED", voter_id=voter_id, details="Invalid challenge", ip=ip, db=db)
-            raise HTTPException(403, "Invalid or expired challenge")
-
-        if not verify_signature_with_public_key(
-            voter.fingerprint_public_key,
-            signature,
-            challenge
-        ):
-            log_audit("VOTE_FAILED", voter_id=voter_id, details="Invalid signature", ip=ip, db=db)
-            raise HTTPException(403, "Fingerprint verification failed")
-
-        if voter.fingerprint_hash and fingerprint_hash:
-            if voter.fingerprint_hash != fingerprint_hash:
-                log_audit("VOTE_FAILED", voter_id=voter_id, details="Fingerprint hash mismatch during vote", ip=ip, db=db)
-                raise HTTPException(403, "Fingerprint does not match enrolled fingerprint")
-
-        # Face verification is still mandatory at vote time
-        stored_embedding = json.loads(voter.face_embedding)
-        face_valid = verify_face(stored_embedding, selfie, threshold=0.6)
-        if not face_valid:
-            log_audit("VOTE_FAILED", voter_id=voter_id, details="Face verification failed during vote", ip=ip, db=db)
-            raise HTTPException(403, "Face verification failed")
-
-        candidate = db.query(Candidate).filter(Candidate.candidate_id == candidate_id).first()
-        if not candidate:
-            raise HTTPException(404, "Candidate not found")
-
-        vote_count = db.query(Vote).filter(Vote.voter_id == voter_id).count()
-        if vote_count >= settings.max_votes_per_voter:
-            raise HTTPException(400, f"Voting limit reached. You can vote for up to {settings.max_votes_per_voter} candidate(s).")
-
-        transaction_id = generate_transaction_id()
-        new_vote = Vote(
-            voter_id=voter_id,
-            candidate_id=candidate_id,
-            voter_fingerprint_hash=fingerprint_hash,
-            transaction_id=transaction_id
-        )
-        db.add(new_vote)
-        voter.has_voted = True
-        db.commit()
-
-        log_audit("VOTE_CAST", voter_id=voter_id, details=f"Voted for {candidate.full_name} ({candidate_id})", ip=ip, db=db)
-        logger.info(f"✅ Vote cast: Voter {voter_id} -> Candidate {candidate_id} (TXN: {transaction_id})")
-
-        remaining = settings.max_votes_per_voter - (vote_count + 1)
-
-        return {
-            "status": "vote cast",
-            "transaction_id": transaction_id,
-            "voter_id": voter_id,
-            "candidate_id": candidate_id,
-            "remaining": remaining,
-            "total_used": vote_count + 1,
-            "message": f"Vote cast successfully! Transaction: {transaction_id}"
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Vote casting error: {e}")
-        raise HTTPException(400, f"Vote failed: {str(e)}")
+    log_audit("VOTE_CAST", voter_id=voter_id, details=f"Voted for {candidate.full_name} ({candidate_id})", ip=ip, db=db)
+    logger.info(f"Vote cast: Voter {voter_id} -> Candidate {candidate_id} (TXN: {transaction_id})")
+    return {
+        "status": "vote cast",
+        "transaction_id": transaction_id,
+        "voter_id": voter_id,
+        "candidate_id": candidate_id,
+        "remaining": 0,
+        "total_used": 1,
+        "message": f"Vote cast successfully! Transaction: {transaction_id}",
+    }
 
 # ===== Candidate Endpoints =====
 @app.post("/api/admin/candidate")
@@ -713,11 +643,13 @@ async def register_candidate(request: Request, db: Session = Depends(get_db)):
             raise HTTPException(400, "Name and role are required")
 
         existing = db.query(Candidate).filter(
-            Candidate.full_name == name.strip(),
-            Candidate.role == role.strip()
+            func.lower(Candidate.full_name) == name.strip().lower(),
+            func.lower(Candidate.role) == role.strip().lower()
         ).first()
         if existing:
             raise HTTPException(400, f"Candidate '{name}' for '{role}' already exists with ID: {existing.candidate_id}")
+        if image and db.query(Candidate).filter(Candidate.image_url == image).first():
+            raise HTTPException(400, "This exact candidate image has already been registered.")
 
         candidate_count = db.query(Candidate).count()
         candidate_number = candidate_count + 1
@@ -803,8 +735,9 @@ async def reset_all(request: Request, db: Session = Depends(get_db)):
     db.query(Candidate).delete()
     db.query(ElectionSettings).delete()
     db.query(AuditLog).delete()
-    if hasattr(app, 'challenges'):
-        app.challenges.clear()
+    for store_name in ("passkey_challenges", "verified_voters"):
+        if hasattr(app, store_name):
+            getattr(app, store_name).clear()
     db.commit()
     logger.warning("All data reset by admin")
     return {"status": "all data reset"}

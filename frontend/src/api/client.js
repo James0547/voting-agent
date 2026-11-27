@@ -30,8 +30,15 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
     }),
+    getVoterPasskeyOptions: (name) => fetchJSON(`${API_BASE}/admin/voter/passkey-options`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name })
+    }),
     getVoters: () => fetchJSON(`${API_BASE}/admin/voters`),
-    getVoter: (id) => fetchJSON(`${API_BASE}/admin/voters/${id}`),
+    getVoter: (id, adminPassword) => fetchJSON(`${API_BASE}/admin/voters/${id}`, {
+        headers: { 'X-Admin-Password': adminPassword }
+    }),
     registerCandidate: (data) => fetchJSON(`${API_BASE}/admin/candidate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -41,12 +48,11 @@ export const api = {
     deleteCandidate: (id) => fetchJSON(`${API_BASE}/admin/candidates/${id}`, {
         method: 'DELETE'
     }),
-    enrollFingerprint: (data) => fetchJSON(`${API_BASE}/mobile/enroll`, {
+    getPasskeyAuthenticationOptions: (voter_id, voter_pin) => fetchJSON(`${API_BASE}/auth/passkey-options`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
+        body: JSON.stringify({ voter_id, voter_pin })
     }),
-    getChallenge: (voterId) => fetchJSON(`${API_BASE}/auth/challenge/${voterId}`),
     verifyVoter: (data) => fetchJSON(`${API_BASE}/auth/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

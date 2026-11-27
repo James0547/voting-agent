@@ -12,6 +12,8 @@ services:
         sync: false
       - key: FRONTEND_URL
         sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
       - key: PYTHON_VERSION
         value: 3.9.13  # Corrected to your local version
 

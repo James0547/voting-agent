@@ -303,6 +303,10 @@ body {
     flex-wrap: wrap;
 }
 
+.camera-controls .btn {
+    min-width: 0;
+}
+
 /* ===== Face Preview ===== */
 .face-preview {
     width: 120px;
@@ -349,6 +353,9 @@ body {
     text-align: center;
     transition: all 0.2s;
     cursor: pointer;
+    color: inherit;
+    font: inherit;
+    width: 100%;
 }
 
 .candidate-card:hover:not(.disabled) {
@@ -387,12 +394,14 @@ body {
 }
 
 .candidate-card .candidate-name {
+    display: block;
     font-weight: 600;
     font-size: 1.05rem;
     color: #2d3748;
 }
 
 .candidate-card .candidate-role {
+    display: block;
     font-size: 0.85rem;
     color: #718096;
 }
@@ -419,7 +428,85 @@ body {
     font-size: 0.95rem;
 }
 
+.voter-info img {
+    width: 60px;
+    height: 60px;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 2px solid #3182ce;
+}
+
+.candidate-vote-action {
+    display: block;
+    margin-top: 0.75rem;
+    color: #2b6cb0;
+    font-size: 0.85rem;
+    font-weight: 600;
+}
+
+.verified-voter-card {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 1.25rem;
+    flex-wrap: wrap;
+    padding: 1.5rem;
+    background: #f7fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.75rem;
+}
+
+.verified-voter-card > img {
+    width: 140px;
+    height: 140px;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 3px solid #3182ce;
+}
+
+.verified-voter-details {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.verified-voter-name {
+    font-size: 1.25rem;
+}
+
+.verified-status {
+    color: #276749;
+    font-weight: 600;
+}
+
+.vote-confirmation {
+    margin-top: 1rem;
+}
+
 /* ===== Admin Tabs ===== */
+.admin-summary {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 1rem;
+    margin-bottom: 1.25rem;
+}
+
+.summary-card {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 1rem 1.25rem;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.75rem;
+    color: #4a5568;
+}
+
+.summary-card strong {
+    color: #2b6cb0;
+    font-size: 1.5rem;
+}
+
 .admin-tabs {
     display: flex;
     gap: 0.5rem;
@@ -546,6 +633,34 @@ body {
     font-size: 0.85rem;
 }
 
+.roster-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
+    margin-bottom: 1rem;
+}
+
+.voter-credentials {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    margin-top: 0.5rem;
+    color: #4a5568;
+    font-size: 0.85rem;
+}
+
+.credential-toggle {
+    flex-shrink: 0;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.85rem;
+}
+
+.voter-print-sheet {
+    display: none;
+}
+
 /* ===== Complete Page ===== */
 .complete-icon {
     font-size: 4rem;
@@ -620,6 +735,31 @@ body {
     
     .container {
         padding: 0.5rem !important;
+    }
+
+    body.voter-roster-printing * {
+        visibility: hidden !important;
+    }
+
+    body.voter-roster-printing .voter-print-sheet,
+    body.voter-roster-printing .voter-print-sheet * {
+        visibility: visible !important;
+    }
+
+    body.voter-roster-printing .voter-print-sheet {
+        display: block !important;
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        padding: 0;
+        color: #000;
+        background: #fff;
+        text-align: left;
+        font: 12pt/1.5 Arial, sans-serif;
+    }
+
+    body.voter-roster-printing .voter-print-sheet div {
+        margin: 0 0 0.25rem;
     }
 }
 

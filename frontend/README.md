@@ -14,3 +14,24 @@ The React Compiler is not enabled on this template because of its impact on dev 
 ## Expanding the Oxlint configuration
 
 If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+
+## Voting authentication and roster printing
+
+Voter registration enrolls a platform passkey through the browser. At voting time,
+the voter enters their ID and PIN and confirms with that same device passkey; no
+new face photo is taken. The device may use a fingerprint, face unlock, or its
+configured screen lock, so the browser cannot guarantee which biometric method
+was used. WebAuthn requires HTTPS in production (localhost is allowed for local
+development).
+
+Set the backend `FRONTEND_URL` to the exact frontend origin. The optional
+`WEBAUTHN_ORIGIN` and `WEBAUTHN_RP_ID` settings override the WebAuthn origin and
+domain, respectively. Configure `ADMIN_PASSWORD` on the backend to allow admins
+to reveal voter IDs and PINs; this is never sent with the printable roster.
+Existing voters enrolled with the old simulated fingerprint flow can be
+re-enrolled by name to enroll a real passkey while retaining their ID and PIN.
+
+The admin voter roster can be printed or saved as PDF from the browser's print
+dialog; the roster printout contains voter names only. Duplicate checks reject
+reused exact photo files and duplicate names; they do not recognize the same
+person in different photographs.

@@ -1,6 +1,7 @@
 // src/components/AdminPage.jsx
 import React, { useState, useEffect } from 'react';
 import { api } from '../api/client';
+import { createPlatformPasskey, getPasskeyErrorMessage } from '../api/passkeys';
 import ResultsTable from './ResultsTable';
 import CameraCapture from './CameraCapture';
 
@@ -11,6 +12,9 @@ export default function AdminPage() {
     const [results, setResults] = useState([]);
     const [loading, setLoading] = useState(false);
     const [message, setMessage] = useState({ text: '', type: '' });
+    const [expandedVoterId, setExpandedVoterId] = useState(null);
+    const [voterDetails, setVoterDetails] = useState(null);
+    const [adminPassword, setAdminPassword] = useState('');
 
     // Voter form
     const [voterName, setVoterName] = useState('');
@@ -94,7 +98,7 @@ export default function AdminPage() {
         setShowVoterCamera(false);
     };
 
-    // ===== Register Voter (with camera + generated fingerprint key) =====
+    // ===== Register Voter and enroll a device passkey =====
     const registerVoter = async () => {
         if (!voterName.trim()) {
             showMessage('Please enter a voter name.', 'error');
@@ -107,27 +111,18 @@ export default function AdminPage() {
 
         setLoading(true);
         try {
-            // Generate ECDSA keypair (the "fingerprint" credential)
-            let publicKeyPem = null;
-            if (window.crypto?.subtle) {
-                const keyPair = await window.crypto.subtle.generateKey(
-                    { name: 'ECDSA', namedCurve: 'P-256' },
-                    true,
-                    ['sign', 'verify']
-                );
-                const spki = await window.crypto.subtle.exportKey('spki', keyPair.publicKey);
-                const b64 = btoa(String.fromCharCode(...new Uint8Array(spki)));
-                publicKeyPem = `-----BEGIN PUBLIC KEY-----\n${b64.match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----`;
-            }
+            const passkeyOptions = await api.getVoterPasskeyOptions(voterName.trim());
+            const passkeyResponse = await createPlatformPasskey(passkeyOptions.options);
 
             const result = await api.registerVoter({
                 name: voterName.trim(),
                 face_image: faceImage,
-                public_key: publicKeyPem
+                registration_id: passkeyOptions.registration_id,
+                passkey_response: passkeyResponse,
             });
 
             showMessage(
-                `✅ Voter "${voterName}" registered! ID: ${result.voter_id} | PIN: ${result.voter_pin}`,
+                `Voter ${result.status}. ID: ${result.voter_id} | PIN: ${result.voter_pin}. Keep these credentials private.`,
                 'success'
             );
             setVoterName('');
@@ -135,9 +130,35 @@ export default function AdminPage() {
             setFacePreview(null);
             await loadVoters();
         } catch (err) {
-            showMessage(`❌ ${err.message || 'Registration failed'}`, 'error');
+            showMessage(`❌ ${getPasskeyErrorMessage(err)}`, 'error');
         }
         setLoading(false);
+    };
+
+    const toggleVoterDetails = async (voterId) => {
+        if (expandedVoterId === voterId) {
+            setExpandedVoterId(null);
+            setVoterDetails(null);
+            return;
+        }
+        if (!adminPassword) {
+            showMessage('Enter the admin password to view voter ID and PIN.', 'error');
+            return;
+        }
+        try {
+            const details = await api.getVoter(voterId, adminPassword);
+            setVoterDetails(details);
+            setExpandedVoterId(voterId);
+        } catch (err) {
+            showMessage(`Unable to load voter credentials: ${err.message}`, 'error');
+        }
+    };
+
+    const printVoterNames = () => {
+        const clearPrintMode = () => document.body.classList.remove('voter-roster-printing');
+        document.body.classList.add('voter-roster-printing');
+        window.addEventListener('afterprint', clearPrintMode, { once: true });
+        window.print();
     };
 
     // ===== Candidate image upload (file — kept as-is) =====
@@ -228,6 +249,17 @@ export default function AdminPage() {
 
     return (
         <div>
+            <div className="admin-summary">
+                <div className="summary-card">
+                    <span>Total registered voters</span>
+                    <strong>{voters.length}</strong>
+                </div>
+                <div className="summary-card">
+                    <span>Registered candidates</span>
+                    <strong>{candidates.length}</strong>
+                </div>
+            </div>
+
             {/* Admin Tabs */}
             <div className="admin-tabs">
                 <button
@@ -285,7 +317,7 @@ export default function AdminPage() {
                             </div>
 
                             <div className="form-group">
-                                <label>Face Capture (Camera Required)</label>
+                                <label>Face Capture (Required)</label>
                                 <div className="face-capture-area">
                                     {!showVoterCamera && !facePreview && (
                                         <button
@@ -324,6 +356,9 @@ export default function AdminPage() {
                                 </div>
                             </div>
                         </div>
+                        <p className="card-subtitle">
+                            During registration, the voter must complete the device passkey prompt. The device may use a fingerprint, face unlock, or its configured screen lock.
+                        </p>
 
                         <button
                             className="btn btn-success"
@@ -335,23 +370,58 @@ export default function AdminPage() {
                     </div>
 
                     <div className="card">
-                        <h3>Registered Voters ({voters.length})</h3>
+                        <div className="roster-heading">
+                            <h3>Registered Voters ({voters.length})</h3>
+                            <button
+                                className="btn btn-secondary"
+                                onClick={printVoterNames}
+                                disabled={voters.length === 0}
+                            >
+                                🖨️ Print voter names / Save as PDF
+                            </button>
+                        </div>
+                        <div className="form-group">
+                            <label htmlFor="admin-password">Admin password (required to reveal voter credentials)</label>
+                            <input
+                                id="admin-password"
+                                type="password"
+                                autoComplete="current-password"
+                                value={adminPassword}
+                                onChange={event => setAdminPassword(event.target.value)}
+                                placeholder="Enter configured admin password"
+                            />
+                        </div>
                         <div className="data-list">
                             {voters.length === 0 ? (
                                 <p className="text-muted">No voters registered yet.</p>
                             ) : (
                                 voters.map(v => (
                                     <div key={v.id} className="data-item">
-                                        <span className="name">{v.name}</span>
-                                        <span className="meta">
-                                            ID: {v.id} {v.has_voted && '✅ Voted'}
-                                            {v.fingerprint_enrolled && ' 🔐'}
-                                            {v.has_pin && ' 🔑'}
-                                        </span>
+                                        <div>
+                                            <span className="name">{v.name}</span>
+                                            {expandedVoterId === v.id && voterDetails && (
+                                                <div className="voter-credentials">
+                                                    <span>Voter ID: <strong>{voterDetails.id}</strong></span>
+                                                    <span>PIN: <strong>{voterDetails.voter_pin}</strong></span>
+                                                    <span>{voterDetails.has_voted ? 'Already voted' : 'Not yet voted'}</span>
+                                                    <span>{voterDetails.fingerprint_enrolled ? 'Device passkey enrolled' : 'No device passkey'}</span>
+                                                </div>
+                                            )}
+                                        </div>
+                                        <button
+                                            className="btn btn-secondary credential-toggle"
+                                            onClick={() => toggleVoterDetails(v.id)}
+                                            aria-expanded={expandedVoterId === v.id}
+                                        >
+                                            {expandedVoterId === v.id ? 'Hide credentials' : 'View ID & PIN'}
+                                        </button>
                                     </div>
                                 ))
                             )}
                         </div>
+                    </div>
+                    <div className="voter-print-sheet" aria-hidden="true">
+                        {voters.map(v => <div key={v.id}>{v.name}</div>)}
                     </div>
                 </>
             )}
