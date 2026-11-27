@@ -14,7 +14,11 @@ export default function AdminPage() {
     const [message, setMessage] = useState({ text: '', type: '' });
     const [expandedVoterId, setExpandedVoterId] = useState(null);
     const [voterDetails, setVoterDetails] = useState(null);
+    const [adminToken, setAdminToken] = useState(null);
+    const [adminUsername, setAdminUsername] = useState('adminvote');
     const [adminPassword, setAdminPassword] = useState('');
+    const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
+    const [checkingAdminSession, setCheckingAdminSession] = useState(true);
 
     // Voter form
     const [voterName, setVoterName] = useState('');
@@ -33,15 +37,31 @@ export default function AdminPage() {
     const [timerEnd, setTimerEnd] = useState('');
 
     useEffect(() => {
+        const storedToken = sessionStorage.getItem('adminSessionToken');
+        if (!storedToken) {
+            setCheckingAdminSession(false);
+            return;
+        }
+        api.verifyAdminSession(storedToken)
+            .then(() => {
+                setAdminToken(storedToken);
+                setIsAdminAuthenticated(true);
+            })
+            .catch(() => sessionStorage.removeItem('adminSessionToken'))
+            .finally(() => setCheckingAdminSession(false));
+    }, []);
+
+    useEffect(() => {
+        if (!isAdminAuthenticated) return;
         loadVoters();
         loadCandidates();
         loadResults();
         loadSettings();
-    }, []);
+    }, [isAdminAuthenticated]);
 
     const loadVoters = async () => {
         try {
-            const data = await api.getVoters();
+            const data = await api.getVoters(adminToken);
             setVoters(Array.isArray(data) ? data : []);
         } catch (err) {
             console.error('Load voters error:', err);
@@ -51,7 +71,7 @@ export default function AdminPage() {
 
     const loadCandidates = async () => {
         try {
-            const data = await api.getCandidates();
+            const data = await api.getAdminCandidates(adminToken);
             setCandidates(Array.isArray(data) ? data : []);
         } catch (err) {
             console.error('Load candidates error:', err);
@@ -61,7 +81,7 @@ export default function AdminPage() {
 
     const loadResults = async () => {
         try {
-            const data = await api.getResults();
+            const data = await api.getResults(adminToken);
             setResults(data.results || []);
         } catch (err) {
             console.error('Load results error:', err);
@@ -82,6 +102,37 @@ export default function AdminPage() {
     const showMessage = (text, type = 'success') => {
         setMessage({ text, type });
         setTimeout(() => setMessage({ text: '', type: '' }), 6000);
+    };
+
+    const loginAdmin = async (event) => {
+        event.preventDefault();
+        setLoading(true);
+        setMessage({ text: '', type: '' });
+        try {
+            const session = await api.loginAdmin({
+                username: adminUsername.trim(),
+                password: adminPassword,
+            });
+            sessionStorage.setItem('adminSessionToken', session.token);
+            setAdminToken(session.token);
+            setIsAdminAuthenticated(true);
+            setAdminPassword('');
+        } catch (error) {
+            setMessage({ text: error.message || 'Admin sign-in failed.', type: 'error' });
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const logoutAdmin = () => {
+        sessionStorage.removeItem('adminSessionToken');
+        setAdminToken(null);
+        setIsAdminAuthenticated(false);
+        setExpandedVoterId(null);
+        setVoterDetails(null);
+        setVoters([]);
+        setCandidates([]);
+        setResults([]);
     };
 
     // ===== Voter camera capture =====
@@ -111,7 +162,7 @@ export default function AdminPage() {
 
         setLoading(true);
         try {
-            const passkeyOptions = await api.getVoterPasskeyOptions(voterName.trim());
+            const passkeyOptions = await api.getVoterPasskeyOptions(voterName.trim(), adminToken);
             const passkeyResponse = await createPlatformPasskey(passkeyOptions.options);
 
             const result = await api.registerVoter({
@@ -119,7 +170,7 @@ export default function AdminPage() {
                 face_image: faceImage,
                 registration_id: passkeyOptions.registration_id,
                 passkey_response: passkeyResponse,
-            });
+            }, adminToken);
 
             showMessage(
                 `Voter ${result.status}. ID: ${result.voter_id} | PIN: ${result.voter_pin}. Keep these credentials private.`,
@@ -141,12 +192,8 @@ export default function AdminPage() {
             setVoterDetails(null);
             return;
         }
-        if (!adminPassword) {
-            showMessage('Enter the admin password to view voter ID and PIN.', 'error');
-            return;
-        }
         try {
-            const details = await api.getVoter(voterId, adminPassword);
+            const details = await api.getVoter(voterId, adminToken);
             setVoterDetails(details);
             setExpandedVoterId(voterId);
         } catch (err) {
@@ -206,7 +253,7 @@ export default function AdminPage() {
                 name: candidateName.trim(),
                 role: candidateRole.trim(),
                 image: candidateImage || ''
-            });
+            }, adminToken);
             showMessage(`✅ Candidate "${candidateName}" added for "${candidateRole}"!`, 'success');
             setCandidateName('');
             setCandidateRole('');
@@ -227,7 +274,7 @@ export default function AdminPage() {
         }
         setLoading(true);
         try {
-            await api.setSettings({ start: timerStart, end: timerEnd });
+            await api.setSettings({ start: timerStart, end: timerEnd }, adminToken);
             showMessage('✅ Election timer set successfully!', 'success');
         } catch (err) {
             showMessage(`❌ ${err.message || 'Failed to set timer'}`, 'error');
@@ -247,6 +294,56 @@ export default function AdminPage() {
         setLoading(false);
     };
 
+    if (checkingAdminSession) {
+        return <div className="card">Checking administrator session…</div>;
+    }
+
+    if (!isAdminAuthenticated) {
+        return (
+            <div className="card animate-in admin-login-card">
+                <div className="card-header">
+                    <span className="card-icon">🔐</span>
+                    <h2>Administrator Sign In</h2>
+                </div>
+                <p className="card-subtitle">
+                    Sign in to manage voters, candidates, election settings, and voter credentials.
+                </p>
+                <form onSubmit={loginAdmin}>
+                    <div className="form-group">
+                        <label htmlFor="admin-username">Username</label>
+                        <input
+                            id="admin-username"
+                            type="text"
+                            autoComplete="username"
+                            value={adminUsername}
+                            onChange={event => setAdminUsername(event.target.value)}
+                            required
+                        />
+                    </div>
+                    <div className="form-group">
+                        <label htmlFor="admin-login-password">Password</label>
+                        <input
+                            id="admin-login-password"
+                            type="password"
+                            autoComplete="current-password"
+                            value={adminPassword}
+                            onChange={event => setAdminPassword(event.target.value)}
+                            required
+                        />
+                    </div>
+                    {message.text && (
+                        <div className={`result-message ${message.type}`} style={{ display: 'block' }}>
+                            {message.text}
+                        </div>
+                    )}
+                    <button className="btn btn-primary" type="submit" disabled={loading}>
+                        {loading ? 'Signing in…' : 'Sign in'}
+                    </button>
+                </form>
+            </div>
+        );
+    }
+
     return (
         <div>
             <div className="admin-summary">
@@ -258,6 +355,9 @@ export default function AdminPage() {
                     <span>Registered candidates</span>
                     <strong>{candidates.length}</strong>
                 </div>
+                <button className="btn btn-secondary admin-logout" onClick={logoutAdmin}>
+                    Sign out
+                </button>
             </div>
 
             {/* Admin Tabs */}
@@ -379,17 +479,6 @@ export default function AdminPage() {
                             >
                                 🖨️ Print voter names / Save as PDF
                             </button>
-                        </div>
-                        <div className="form-group">
-                            <label htmlFor="admin-password">Admin password (required to reveal voter credentials)</label>
-                            <input
-                                id="admin-password"
-                                type="password"
-                                autoComplete="current-password"
-                                value={adminPassword}
-                                onChange={event => setAdminPassword(event.target.value)}
-                                placeholder="Enter configured admin password"
-                            />
                         </div>
                         <div className="data-list">
                             {voters.length === 0 ? (

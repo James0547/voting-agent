@@ -491,6 +491,15 @@ body {
     margin-bottom: 1.25rem;
 }
 
+.admin-login-card {
+    max-width: 560px;
+    margin: 2rem auto;
+}
+
+.admin-logout {
+    justify-self: end;
+}
+
 .summary-card {
     display: flex;
     justify-content: space-between;

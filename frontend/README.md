@@ -26,8 +26,10 @@ development).
 
 Set the backend `FRONTEND_URL` to the exact frontend origin. The optional
 `WEBAUTHN_ORIGIN` and `WEBAUTHN_RP_ID` settings override the WebAuthn origin and
-domain, respectively. Configure `ADMIN_PASSWORD` on the backend to allow admins
-to reveal voter IDs and PINs; this is never sent with the printable roster.
+domain, respectively. Configure `ADMIN_USERNAME` (defaults to `adminvote`) and
+`ADMIN_PASSWORD` on the backend. Admin sign-in is required for voter/candidate
+management, election settings, results, and voter ID/PIN viewing. Admin sessions
+expire after eight hours.
 Existing voters enrolled with the old simulated fingerprint flow can be
 re-enrolled by name to enroll a real passkey while retaining their ID and PIN.
 

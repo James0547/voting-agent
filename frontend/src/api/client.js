@@ -18,36 +18,60 @@ async function fetchJSON(url, options = {}) {
     return response.json();
 }
 
+function authenticatedOptions(token, options = {}) {
+    return {
+        ...options,
+        headers: {
+            ...options.headers,
+            Authorization: `Bearer ${token}`,
+        },
+    };
+}
+
 export const api = {
     getSettings: () => fetchJSON(`${API_BASE}/settings`),
-    setSettings: (data) => fetchJSON(`${API_BASE}/admin/settings`, {
+    loginAdmin: (data) => fetchJSON(`${API_BASE}/admin/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
     }),
-    registerVoter: (data) => fetchJSON(`${API_BASE}/admin/voter`, {
+    verifyAdminSession: (token) => fetchJSON(
+        `${API_BASE}/admin/session`,
+        authenticatedOptions(token)
+    ),
+    setSettings: (data, token) => fetchJSON(`${API_BASE}/admin/settings`, authenticatedOptions(token, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
-    }),
-    getVoterPasskeyOptions: (name) => fetchJSON(`${API_BASE}/admin/voter/passkey-options`, {
+    })),
+    registerVoter: (data, token) => fetchJSON(`${API_BASE}/admin/voter`, authenticatedOptions(token, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data)
+    })),
+    getVoterPasskeyOptions: (name, token) => fetchJSON(`${API_BASE}/admin/voter/passkey-options`, authenticatedOptions(token, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name })
-    }),
-    getVoters: () => fetchJSON(`${API_BASE}/admin/voters`),
-    getVoter: (id, adminPassword) => fetchJSON(`${API_BASE}/admin/voters/${id}`, {
-        headers: { 'X-Admin-Password': adminPassword }
-    }),
-    registerCandidate: (data) => fetchJSON(`${API_BASE}/admin/candidate`, {
+    })),
+    getVoters: (token) => fetchJSON(`${API_BASE}/admin/voters`, authenticatedOptions(token)),
+    getVoter: (id, token) => fetchJSON(
+        `${API_BASE}/admin/voters/${id}`,
+        authenticatedOptions(token)
+    ),
+    registerCandidate: (data, token) => fetchJSON(`${API_BASE}/admin/candidate`, authenticatedOptions(token, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
-    }),
-    getCandidates: () => fetchJSON(`${API_BASE}/admin/candidates`),
-    deleteCandidate: (id) => fetchJSON(`${API_BASE}/admin/candidates/${id}`, {
+    })),
+    getCandidates: () => fetchJSON(`${API_BASE}/candidates`),
+    getAdminCandidates: (token) => fetchJSON(
+        `${API_BASE}/admin/candidates`,
+        authenticatedOptions(token)
+    ),
+    deleteCandidate: (id, token) => fetchJSON(`${API_BASE}/admin/candidates/${id}`, authenticatedOptions(token, {
         method: 'DELETE'
-    }),
+    })),
     getPasskeyAuthenticationOptions: (voter_id, voter_pin) => fetchJSON(`${API_BASE}/auth/passkey-options`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -63,6 +87,6 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
     }),
-    getResults: () => fetchJSON(`${API_BASE}/admin/results`),
-    getAuditLogs: () => fetchJSON(`${API_BASE}/admin/audit`),
+    getResults: (token) => fetchJSON(`${API_BASE}/admin/results`, authenticatedOptions(token)),
+    getAuditLogs: (token) => fetchJSON(`${API_BASE}/admin/audit`, authenticatedOptions(token)),
 };

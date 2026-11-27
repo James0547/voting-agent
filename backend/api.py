@@ -1,11 +1,13 @@
 # backend/api.py - Production Version with Neon Database
 import os
 import base64
+import binascii
 import json
 import logging
 import hashlib
 import hmac
 import secrets
+import time
 from datetime import datetime
 from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Depends, Request
@@ -225,13 +227,52 @@ def verified_voter_store() -> dict:
         app.verified_voters = {}
     return app.verified_voters
 
-def require_admin_password(request: Request) -> None:
+def admin_configuration() -> tuple:
+    username = os.environ.get("ADMIN_USERNAME", "adminvote")
     expected_password = os.environ.get("ADMIN_PASSWORD")
     if not expected_password:
-        raise HTTPException(503, "Admin credential viewing is disabled until ADMIN_PASSWORD is configured.")
-    supplied_password = request.headers.get("X-Admin-Password", "")
-    if not hmac.compare_digest(supplied_password, expected_password):
-        raise HTTPException(403, "Admin password is incorrect.")
+        raise HTTPException(503, "Admin login is disabled until ADMIN_PASSWORD is configured.")
+    return username, expected_password
+
+def create_admin_token(username: str, password: str) -> str:
+    payload = json.dumps({
+        "sub": username,
+        "exp": int(time.time()) + 8 * 60 * 60,
+        "nonce": secrets.token_urlsafe(16),
+    }, separators=(",", ":")).encode("utf-8")
+    encoded_payload = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    signing_key = hashlib.sha256(password.encode("utf-8")).digest()
+    signature = hmac.new(signing_key, encoded_payload.encode("ascii"), hashlib.sha256).digest()
+    encoded_signature = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+    return f"{encoded_payload}.{encoded_signature}"
+
+def require_admin(request: Request) -> str:
+    username, password = admin_configuration()
+    authorization = request.headers.get("Authorization", "")
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(401, "Please sign in as an administrator.")
+
+    try:
+        encoded_payload, encoded_signature = token.split(".", 1)
+        signing_key = hashlib.sha256(password.encode("utf-8")).digest()
+        expected_signature = hmac.new(
+            signing_key, encoded_payload.encode("ascii"), hashlib.sha256
+        ).digest()
+        supplied_signature = base64.urlsafe_b64decode(
+            encoded_signature + "=" * (-len(encoded_signature) % 4)
+        )
+        if not hmac.compare_digest(supplied_signature, expected_signature):
+            raise ValueError("Invalid token signature")
+        payload = base64.urlsafe_b64decode(
+            encoded_payload + "=" * (-len(encoded_payload) % 4)
+        )
+        claims = json.loads(payload)
+        if claims.get("sub") != username or int(claims.get("exp", 0)) <= int(time.time()):
+            raise ValueError("Expired or invalid token")
+    except (binascii.Error, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        raise HTTPException(401, "Administrator session is invalid or expired. Please sign in again.")
+    return username
 
 def discard_expired_passkey_challenges() -> None:
     now = datetime.utcnow().timestamp()
@@ -245,6 +286,28 @@ def discard_expired_passkey_challenges() -> None:
             del verified[token]
 
 # ===== ENDPOINTS =====
+
+@app.post("/api/admin/login")
+async def admin_login(request: Request):
+    configured_username, configured_password = admin_configuration()
+    data = await request.json()
+    if not isinstance(data, dict):
+        raise HTTPException(400, "A username and password are required.")
+    supplied_username = str(data.get("username", ""))
+    supplied_password = str(data.get("password", ""))
+    username_matches = hmac.compare_digest(supplied_username, configured_username)
+    password_matches = hmac.compare_digest(supplied_password, configured_password)
+    if not username_matches or not password_matches:
+        raise HTTPException(401, "Admin username or password is incorrect.")
+    return {
+        "token": create_admin_token(configured_username, configured_password),
+        "username": configured_username,
+        "expires_in": 8 * 60 * 60,
+    }
+
+@app.get("/api/admin/session")
+def verify_admin_session(request: Request):
+    return {"authenticated": True, "username": require_admin(request)}
 
 @app.get("/api/health")
 def health_check():
@@ -279,6 +342,7 @@ def get_settings(db: Session = Depends(get_db)):
 
 @app.post("/api/admin/settings")
 async def set_settings(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
     try:
         data = await request.json()
         start_str = data.get("start")
@@ -309,6 +373,7 @@ async def set_settings(request: Request, db: Session = Depends(get_db)):
 # ===== Voter Endpoints =====
 @app.post("/api/admin/voter/passkey-options")
 async def get_voter_passkey_registration_options(request: Request):
+    require_admin(request)
     data = await request.json()
     name = str(data.get("name", "")).strip()
     if not name:
@@ -341,6 +406,7 @@ async def get_voter_passkey_registration_options(request: Request):
 
 @app.post("/api/admin/voter")
 async def register_voter(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
     try:
         data = await request.json()
         name = str(data.get("name", "")).strip()
@@ -445,7 +511,8 @@ async def register_voter(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(400, f"Registration failed: {str(e)}")
 
 @app.get("/api/admin/voters")
-def get_all_voters(db: Session = Depends(get_db)):
+def get_all_voters(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
     voters = db.query(Voter).all()
     return [
         {
@@ -461,7 +528,7 @@ def get_all_voters(db: Session = Depends(get_db)):
 
 @app.get("/api/admin/voters/{voter_id}")
 def get_voter(voter_id: str, request: Request, db: Session = Depends(get_db)):
-    require_admin_password(request)
+    require_admin(request)
     voter = db.query(Voter).filter(Voter.voter_id == voter_id).first()
     if not voter:
         raise HTTPException(404, "Voter not found")
@@ -633,6 +700,7 @@ async def cast_vote(request: Request, db: Session = Depends(get_db)):
 # ===== Candidate Endpoints =====
 @app.post("/api/admin/candidate")
 async def register_candidate(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
     try:
         data = await request.json()
         name = data.get("name")
@@ -682,7 +750,15 @@ async def register_candidate(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(400, f"Failed to add candidate: {str(e)}")
 
 @app.get("/api/admin/candidates")
-def get_all_candidates(db: Session = Depends(get_db)):
+def get_all_candidates(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    return list_candidates(db)
+
+@app.get("/api/candidates")
+def get_public_candidates(db: Session = Depends(get_db)):
+    return list_candidates(db)
+
+def list_candidates(db: Session) -> list:
     candidates = db.query(Candidate).all()
     return [
         {
@@ -695,7 +771,8 @@ def get_all_candidates(db: Session = Depends(get_db)):
     ]
 
 @app.delete("/api/admin/candidates/{candidate_id}")
-def delete_candidate(candidate_id: str, db: Session = Depends(get_db)):
+def delete_candidate(candidate_id: str, request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
     candidate = db.query(Candidate).filter(Candidate.candidate_id == candidate_id).first()
     if not candidate:
         raise HTTPException(404, "Candidate not found")
@@ -705,7 +782,8 @@ def delete_candidate(candidate_id: str, db: Session = Depends(get_db)):
     return {"status": "deleted"}
 
 @app.get("/api/admin/results")
-def get_results(db: Session = Depends(get_db)):
+def get_results(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
     candidates = db.query(Candidate).all()
     total_votes = db.query(Vote).count()
 
@@ -730,6 +808,7 @@ def get_results(db: Session = Depends(get_db)):
 
 @app.delete("/api/admin/reset")
 async def reset_all(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
     db.query(Vote).delete()
     db.query(Voter).delete()
     db.query(Candidate).delete()
