@@ -1,5 +1,6 @@
 # backend/api.py - Production Version with Neon Database
 import os
+import asyncio
 import base64
 import binascii
 import json
@@ -8,7 +9,7 @@ import hashlib
 import hmac
 import secrets
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,15 +34,15 @@ from webauthn.helpers.structs import (
 )
 
 # ===== NEON DATABASE CONFIGURATION =====
-NEON_DATABASE_URL = "postgresql://neondb_owner:npg_F3Qo7xpadsWV@ep-wild-mouse-ap158ovg-pooler.c-7.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
-
-DATABASE_URL = os.environ.get("DATABASE_URL", NEON_DATABASE_URL)
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL must be configured in the environment.")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # ===== Database Setup =====
-logger.info(f"Using database: {DATABASE_URL[:50]}...")
+logger.info("Database connection configured")
 
 engine = create_engine(
     DATABASE_URL,
@@ -110,6 +111,14 @@ class ElectionSettings(Base):
     require_face = Column(Boolean, default=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+class RegistrationSettings(Base):
+    __tablename__ = "registration_settings"
+    id = Column(Integer, primary_key=True)
+    voter_registration_end = Column(DateTime, nullable=True)
+    candidate_registration_end = Column(DateTime, nullable=True)
+    cleanup_completed_at = Column(DateTime, nullable=True)
+    archived_results = Column(Text, nullable=True)
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     id = Column(Integer, primary_key=True, index=True)
@@ -128,6 +137,20 @@ except Exception as e:
 
 # ===== FastAPI App =====
 app = FastAPI(title="School Voting System API", version="4.3.0")
+
+@app.on_event("startup")
+async def start_registration_cleanup():
+    app.registration_cleanup_task = asyncio.create_task(registration_cleanup_loop())
+
+@app.on_event("shutdown")
+async def stop_registration_cleanup():
+    task = getattr(app, "registration_cleanup_task", None)
+    if task:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 # ===== CORS Middleware =====
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:5173")
@@ -159,7 +182,102 @@ app.add_middleware(
 def get_db():
     db = SessionLocal()
     try:
+        run_due_registration_cleanup(db)
         yield db
+    finally:
+        db.close()
+
+def parse_datetime_utc(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+def registration_deadline(db: Session, registration_type: str):
+    settings = db.query(RegistrationSettings).filter(RegistrationSettings.id == 1).first()
+    if not settings:
+        return None
+    if registration_type == "voter":
+        return settings.voter_registration_end
+    return settings.candidate_registration_end
+
+def require_registration_open(db: Session, registration_type: str) -> datetime:
+    deadline = registration_deadline(db, registration_type)
+    if not deadline:
+        raise HTTPException(403, f"Set the {registration_type} registration deadline before registering or deleting records.")
+    if datetime.utcnow() >= deadline:
+        raise HTTPException(403, f"{registration_type.capitalize()} registration is closed; records can no longer be deleted.")
+    return deadline
+
+def build_results_snapshot(db: Session) -> dict:
+    candidates = db.query(Candidate).all()
+    total_votes = db.query(Vote).count()
+    results = []
+    for candidate in candidates:
+        vote_count = db.query(Vote).filter(Vote.candidate_id == candidate.candidate_id).count()
+        percentage = (vote_count / total_votes * 100) if total_votes else 0
+        results.append({
+            "candidate": candidate.full_name,
+            "role": candidate.role,
+            "votes": vote_count,
+            "percentage": round(percentage, 2),
+        })
+    results.sort(key=lambda result: result["votes"], reverse=True)
+    return {
+        "results": results,
+        "total_ballots": total_votes,
+        "timestamp": datetime.utcnow().isoformat(),
+        "winner": results[0]["candidate"] if results and results[0]["votes"] > 0 else None,
+    }
+
+def run_due_registration_cleanup(db: Session) -> bool:
+    election = db.query(ElectionSettings).first()
+    if not election or not election.voting_end:
+        return False
+    cleanup_due = election.voting_end + timedelta(days=14)
+    if datetime.utcnow() < cleanup_due:
+        return False
+
+    settings = db.query(RegistrationSettings).filter(
+        RegistrationSettings.id == 1
+    ).with_for_update().first()
+    if not settings:
+        settings = RegistrationSettings(id=1)
+        db.add(settings)
+        db.flush()
+    if settings.cleanup_completed_at:
+        return False
+
+    settings.archived_results = json.dumps(build_results_snapshot(db))
+    settings.cleanup_completed_at = datetime.utcnow()
+    voter_count = db.query(Voter).count()
+    candidate_count = db.query(Candidate).count()
+    db.query(Voter).delete(synchronize_session=False)
+    db.query(Candidate).delete(synchronize_session=False)
+    db.add(AuditLog(
+        action="REGISTRATION_DATA_AUTO_PURGED",
+        details=f"Automatically removed {voter_count} voter and {candidate_count} candidate registrations.",
+    ))
+    db.commit()
+    logger.info(
+        "Automatically purged %s voter and %s candidate registrations after retention period",
+        voter_count,
+        candidate_count,
+    )
+    return True
+
+async def registration_cleanup_loop():
+    while True:
+        await asyncio.to_thread(run_scheduled_registration_cleanup)
+        await asyncio.sleep(3600)
+
+def run_scheduled_registration_cleanup() -> None:
+    db = SessionLocal()
+    try:
+        run_due_registration_cleanup(db)
+    except Exception:
+        db.rollback()
+        logger.exception("Scheduled registration cleanup failed")
     finally:
         db.close()
 
@@ -352,12 +470,26 @@ async def set_settings(request: Request, db: Session = Depends(get_db)):
         if not start_str or not end_str:
             raise HTTPException(400, "Start and end times are required")
 
+        start = parse_datetime_utc(start_str)
+        end = parse_datetime_utc(end_str)
+        if start >= end:
+            raise HTTPException(400, "Election end time must be after its start time.")
+
+        registration = db.query(RegistrationSettings).filter(RegistrationSettings.id == 1).first()
+        if registration:
+            for deadline in (
+                registration.voter_registration_end,
+                registration.candidate_registration_end,
+            ):
+                if deadline and deadline >= start:
+                    raise HTTPException(400, "Registration deadlines must be before voting starts.")
+
         settings = db.query(ElectionSettings).first()
         if not settings:
             settings = ElectionSettings()
 
-        settings.voting_start = datetime.fromisoformat(start_str.replace('Z', '+00:00'))
-        settings.voting_end = datetime.fromisoformat(end_str.replace('Z', '+00:00'))
+        settings.voting_start = start
+        settings.voting_end = end
         settings.max_votes_per_voter = max_votes
         settings.require_face = False
         db.add(settings)
@@ -370,10 +502,86 @@ async def set_settings(request: Request, db: Session = Depends(get_db)):
         logger.error(f"Set settings error: {e}")
         raise HTTPException(400, f"Failed to set settings: {str(e)}")
 
+@app.get("/api/admin/registration-settings")
+def get_registration_settings(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    registration = db.query(RegistrationSettings).filter(RegistrationSettings.id == 1).first()
+    election = db.query(ElectionSettings).first()
+    now = datetime.utcnow()
+    voter_end = registration.voter_registration_end if registration else None
+    candidate_end = registration.candidate_registration_end if registration else None
+    cleanup_at = election.voting_end + timedelta(days=14) if election else None
+    return {
+        "voter_registration_end": voter_end.isoformat() if voter_end else None,
+        "candidate_registration_end": candidate_end.isoformat() if candidate_end else None,
+        "voter_registration_open": bool(voter_end and now < voter_end),
+        "candidate_registration_open": bool(candidate_end and now < candidate_end),
+        "cleanup_at": cleanup_at.isoformat() if cleanup_at else None,
+        "cleanup_completed_at": (
+            registration.cleanup_completed_at.isoformat()
+            if registration and registration.cleanup_completed_at else None
+        ),
+    }
+
+@app.post("/api/admin/registration-settings")
+async def set_registration_settings(request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    data = await request.json()
+    voter_end_value = data.get("voter_registration_end")
+    candidate_end_value = data.get("candidate_registration_end")
+    if not voter_end_value or not candidate_end_value:
+        raise HTTPException(400, "Set both voter and candidate registration deadlines.")
+
+    voter_end = parse_datetime_utc(voter_end_value)
+    candidate_end = parse_datetime_utc(candidate_end_value)
+    now = datetime.utcnow()
+    registration = db.query(RegistrationSettings).filter(RegistrationSettings.id == 1).first()
+    voter_deadline_locked = bool(
+        registration and registration.voter_registration_end
+        and now >= registration.voter_registration_end
+    )
+    candidate_deadline_locked = bool(
+        registration and registration.candidate_registration_end
+        and now >= registration.candidate_registration_end
+    )
+    if voter_deadline_locked:
+        if voter_end.replace(second=0, microsecond=0) != registration.voter_registration_end.replace(second=0, microsecond=0):
+            raise HTTPException(403, "The voter registration deadline has passed and cannot be changed.")
+        voter_end = registration.voter_registration_end
+    if candidate_deadline_locked:
+        if candidate_end.replace(second=0, microsecond=0) != registration.candidate_registration_end.replace(second=0, microsecond=0):
+            raise HTTPException(403, "The candidate registration deadline has passed and cannot be changed.")
+        candidate_end = registration.candidate_registration_end
+    if not voter_deadline_locked and voter_end <= now:
+        raise HTTPException(400, "The voter registration deadline must be in the future.")
+    if not candidate_deadline_locked and candidate_end <= now:
+        raise HTTPException(400, "The candidate registration deadline must be in the future.")
+
+    election = db.query(ElectionSettings).first()
+    if election and voter_end >= election.voting_start:
+        raise HTTPException(400, "Voter registration must close before voting starts.")
+    if election and candidate_end >= election.voting_start:
+        raise HTTPException(400, "Candidate registration must close before voting starts.")
+
+    if not registration:
+        registration = RegistrationSettings(id=1)
+
+    registration.voter_registration_end = voter_end
+    registration.candidate_registration_end = candidate_end
+    db.add(registration)
+    db.commit()
+    log_audit(
+        "REGISTRATION_DEADLINES_UPDATED",
+        details=f"Voters close: {voter_end.isoformat()}; candidates close: {candidate_end.isoformat()}",
+        db=db,
+    )
+    return {"status": "ok", "message": "Registration deadlines saved."}
+
 # ===== Voter Endpoints =====
 @app.post("/api/admin/voter/passkey-options")
-async def get_voter_passkey_registration_options(request: Request):
+async def get_voter_passkey_registration_options(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
+    require_registration_open(db, "voter")
     data = await request.json()
     name = str(data.get("name", "")).strip()
     if not name:
@@ -407,6 +615,7 @@ async def get_voter_passkey_registration_options(request: Request):
 @app.post("/api/admin/voter")
 async def register_voter(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
+    require_registration_open(db, "voter")
     try:
         data = await request.json()
         name = str(data.get("name", "")).strip()
@@ -462,17 +671,18 @@ async def register_voter(request: Request, db: Session = Depends(get_db)):
             voter_pin = voter.voter_pin or generate_user_pin()
             status = "reenrolled"
         else:
-            voter_count = db.query(Voter).count()
-            voter_number = voter_count + 1
-            voter_id = generate_voter_id(voter_number)
             voter_pin = generate_user_pin()
             voter = Voter(
-                voter_id=voter_id,
+                voter_id="",
                 full_name=name,
                 face_embedding=json.dumps(embedding),
                 face_image=face_image,
                 voter_pin=voter_pin,
             )
+            db.add(voter)
+            db.flush()
+            voter_number = voter.id
+            voter.voter_id = generate_voter_id(voter_number)
             status = "registered"
 
         voter.full_name = name
@@ -541,6 +751,27 @@ def get_voter(voter_id: str, request: Request, db: Session = Depends(get_db)):
         "fingerprint_enrolled": voter.fingerprint_key_type == "webauthn",
         "voter_pin": voter.voter_pin
     }
+
+@app.delete("/api/admin/voters/{voter_id}")
+def delete_voter(voter_id: str, request: Request, db: Session = Depends(get_db)):
+    require_admin(request)
+    require_registration_open(db, "voter")
+    voter = db.query(Voter).filter(Voter.voter_id == voter_id).with_for_update().first()
+    if not voter:
+        raise HTTPException(404, "Voter not found.")
+    if voter.has_voted or db.query(Vote).filter(Vote.voter_id == voter_id).first():
+        raise HTTPException(409, "A voter with a recorded vote cannot be deleted.")
+    name = voter.full_name
+    db.delete(voter)
+    db.commit()
+    log_audit(
+        "VOTER_DELETED",
+        voter_id=voter_id,
+        details=f"Voter registration deleted: {name}",
+        ip=request.client.host if request.client else None,
+        db=db,
+    )
+    return {"status": "deleted"}
 
 # ===== Passkey Verification and Voting =====
 @app.post("/api/auth/passkey-options")
@@ -701,6 +932,7 @@ async def cast_vote(request: Request, db: Session = Depends(get_db)):
 @app.post("/api/admin/candidate")
 async def register_candidate(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
+    require_registration_open(db, "candidate")
     try:
         data = await request.json()
         name = data.get("name")
@@ -719,17 +951,16 @@ async def register_candidate(request: Request, db: Session = Depends(get_db)):
         if image and db.query(Candidate).filter(Candidate.image_url == image).first():
             raise HTTPException(400, "This exact candidate image has already been registered.")
 
-        candidate_count = db.query(Candidate).count()
-        candidate_number = candidate_count + 1
-        candidate_id = generate_candidate_id(candidate_number)
-
         candidate = Candidate(
-            candidate_id=candidate_id,
+            candidate_id="",
             full_name=name.strip(),
             role=role.strip(),
             image_url=image if image else None
         )
         db.add(candidate)
+        db.flush()
+        candidate_number = candidate.id
+        candidate.candidate_id = generate_candidate_id(candidate_number)
         db.commit()
         db.refresh(candidate)
 
@@ -752,67 +983,79 @@ async def register_candidate(request: Request, db: Session = Depends(get_db)):
 @app.get("/api/admin/candidates")
 def get_all_candidates(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
-    return list_candidates(db)
+    return list_candidates(db, include_vote_status=True)
 
 @app.get("/api/candidates")
 def get_public_candidates(db: Session = Depends(get_db)):
     return list_candidates(db)
 
-def list_candidates(db: Session) -> list:
+def list_candidates(db: Session, include_vote_status: bool = False) -> list:
     candidates = db.query(Candidate).all()
-    return [
-        {
-            "id": c.candidate_id,
-            "name": c.full_name,
-            "role": c.role,
-            "image_url": c.image_url
+    voted_candidate_ids = set()
+    if include_vote_status:
+        voted_candidate_ids = {
+            row[0] for row in db.query(Vote.candidate_id).distinct().all()
         }
-        for c in candidates
-    ]
+    results = []
+    for candidate in candidates:
+        item = {
+            "id": candidate.candidate_id,
+            "name": candidate.full_name,
+            "role": candidate.role,
+            "image_url": candidate.image_url,
+        }
+        if include_vote_status:
+            item["has_votes"] = candidate.candidate_id in voted_candidate_ids
+        results.append(item)
+    return results
 
 @app.delete("/api/admin/candidates/{candidate_id}")
 def delete_candidate(candidate_id: str, request: Request, db: Session = Depends(get_db)):
     require_admin(request)
+    require_registration_open(db, "candidate")
     candidate = db.query(Candidate).filter(Candidate.candidate_id == candidate_id).first()
     if not candidate:
-        raise HTTPException(404, "Candidate not found")
+        raise HTTPException(404, "Candidate not found.")
+    if db.query(Vote).filter(Vote.candidate_id == candidate_id).first():
+        raise HTTPException(409, "A candidate with recorded votes cannot be deleted.")
+    candidate_name = candidate.full_name
+    candidate_role = candidate.role
     db.delete(candidate)
     db.commit()
-    log_audit("CANDIDATE_DELETED", details=f"{candidate.full_name} ({candidate_id})", db=db)
+    log_audit(
+        "CANDIDATE_DELETED",
+        details=f"{candidate_name} ({candidate_id}, {candidate_role})",
+        ip=request.client.host if request.client else None,
+        db=db,
+    )
     return {"status": "deleted"}
 
 @app.get("/api/admin/results")
 def get_results(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
-    candidates = db.query(Candidate).all()
-    total_votes = db.query(Vote).count()
-
-    result = []
-    for c in candidates:
-        vote_count = db.query(Vote).filter(Vote.candidate_id == c.candidate_id).count()
-        percentage = (vote_count / total_votes * 100) if total_votes > 0 else 0
-        result.append({
-            "candidate": c.full_name,
-            "role": c.role,
-            "votes": vote_count,
-            "percentage": round(percentage, 2)
-        })
-
-    result.sort(key=lambda x: x["votes"], reverse=True)
-    return {
-        "results": result,
-        "total_ballots": total_votes,
-        "timestamp": datetime.utcnow().isoformat(),
-        "winner": result[0]["candidate"] if result and result[0]["votes"] > 0 else None
-    }
+    registration = db.query(RegistrationSettings).filter(RegistrationSettings.id == 1).first()
+    if registration and registration.cleanup_completed_at and registration.archived_results:
+        return json.loads(registration.archived_results)
+    return build_results_snapshot(db)
 
 @app.delete("/api/admin/reset")
 async def reset_all(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
+    registration = db.query(RegistrationSettings).filter(RegistrationSettings.id == 1).first()
+    now = datetime.utcnow()
+    if registration and (
+        (registration.voter_registration_end and now >= registration.voter_registration_end)
+        or (
+            registration.candidate_registration_end
+            and now >= registration.candidate_registration_end
+        )
+    ):
+        raise HTTPException(403, "The system cannot be reset after a registration deadline has passed.")
     db.query(Vote).delete()
     db.query(Voter).delete()
     db.query(Candidate).delete()
     db.query(ElectionSettings).delete()
+    db.query(RegistrationSettings).delete()
     db.query(AuditLog).delete()
     for store_name in ("passkey_challenges", "verified_voters"):
         if hasattr(app, store_name):

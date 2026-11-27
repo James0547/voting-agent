@@ -5,6 +5,23 @@ import { createPlatformPasskey, getPasskeyErrorMessage } from '../api/passkeys';
 import ResultsTable from './ResultsTable';
 import CameraCapture from './CameraCapture';
 
+function asUtcDate(value) {
+    if (!value) return '';
+    const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value);
+    return new Date(hasTimezone ? value : `${value}Z`);
+}
+
+function toLocalDateTime(value) {
+    const date = asUtcDate(value);
+    if (Number.isNaN(date.getTime())) return '';
+    date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
+    return date.toISOString().slice(0, 16);
+}
+
+function dateTimeToIso(value) {
+    return new Date(value).toISOString();
+}
+
 export default function AdminPage() {
     const [activeTab, setActiveTab] = useState('voters');
     const [voters, setVoters] = useState([]);
@@ -19,6 +36,8 @@ export default function AdminPage() {
     const [adminPassword, setAdminPassword] = useState('');
     const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
     const [checkingAdminSession, setCheckingAdminSession] = useState(true);
+    const [registrationSettings, setRegistrationSettings] = useState(null);
+    const [currentTime, setCurrentTime] = useState(Date.now());
 
     // Voter form
     const [voterName, setVoterName] = useState('');
@@ -35,6 +54,22 @@ export default function AdminPage() {
     // Timer form
     const [timerStart, setTimerStart] = useState('');
     const [timerEnd, setTimerEnd] = useState('');
+    const [voterRegistrationEnd, setVoterRegistrationEnd] = useState('');
+    const [candidateRegistrationEnd, setCandidateRegistrationEnd] = useState('');
+
+    const voterRegistrationOpen = Boolean(
+        registrationSettings?.voter_registration_end
+        && new Date(registrationSettings.voter_registration_end).getTime() > currentTime
+    );
+    const candidateRegistrationOpen = Boolean(
+        registrationSettings?.candidate_registration_end
+        && new Date(registrationSettings.candidate_registration_end).getTime() > currentTime
+    );
+
+    useEffect(() => {
+        const interval = setInterval(() => setCurrentTime(Date.now()), 30000);
+        return () => clearInterval(interval);
+    }, []);
 
     useEffect(() => {
         const storedToken = sessionStorage.getItem('adminSessionToken');
@@ -57,6 +92,7 @@ export default function AdminPage() {
         loadCandidates();
         loadResults();
         loadSettings();
+        loadRegistrationSettings();
     }, [isAdminAuthenticated]);
 
     const loadVoters = async () => {
@@ -92,10 +128,21 @@ export default function AdminPage() {
     const loadSettings = async () => {
         try {
             const data = await api.getSettings();
-            if (data.voting_start) setTimerStart(data.voting_start.slice(0, 16));
-            if (data.voting_end) setTimerEnd(data.voting_end.slice(0, 16));
+            if (data.voting_start) setTimerStart(toLocalDateTime(data.voting_start));
+            if (data.voting_end) setTimerEnd(toLocalDateTime(data.voting_end));
         } catch (err) {
             console.error('Load settings error:', err);
+        }
+    };
+
+    const loadRegistrationSettings = async () => {
+        try {
+            const data = await api.getRegistrationSettings(adminToken);
+            setRegistrationSettings(data);
+            setVoterRegistrationEnd(toLocalDateTime(data.voter_registration_end));
+            setCandidateRegistrationEnd(toLocalDateTime(data.candidate_registration_end));
+        } catch (err) {
+            console.error('Load registration settings error:', err);
         }
     };
 
@@ -201,6 +248,38 @@ export default function AdminPage() {
         }
     };
 
+    const deleteVoter = async (voter) => {
+        if (!voterRegistrationOpen || voter.has_voted) return;
+        if (!window.confirm(`Delete voter ${voter.name} (${voter.id}) and their registration details?`)) return;
+        setLoading(true);
+        try {
+            await api.deleteVoter(voter.id, adminToken);
+            setExpandedVoterId(null);
+            setVoterDetails(null);
+            await loadVoters();
+            showMessage(`Voter ${voter.name} was deleted.`, 'success');
+        } catch (error) {
+            showMessage(error.message || 'Could not delete voter.', 'error');
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const deleteCandidate = async (candidate) => {
+        if (!candidateRegistrationOpen || candidate.has_votes) return;
+        if (!window.confirm(`Delete candidate ${candidate.name} (${candidate.role})?`)) return;
+        setLoading(true);
+        try {
+            await api.deleteCandidate(candidate.id, adminToken);
+            await loadCandidates();
+            showMessage(`Candidate ${candidate.name} was deleted.`, 'success');
+        } catch (error) {
+            showMessage(error.message || 'Could not delete candidate.', 'error');
+        } finally {
+            setLoading(false);
+        }
+    };
+
     const printVoterNames = () => {
         const clearPrintMode = () => document.body.classList.remove('voter-roster-printing');
         document.body.classList.add('voter-roster-printing');
@@ -274,12 +353,37 @@ export default function AdminPage() {
         }
         setLoading(true);
         try {
-            await api.setSettings({ start: timerStart, end: timerEnd }, adminToken);
+            await api.setSettings({
+                start: dateTimeToIso(timerStart),
+                end: dateTimeToIso(timerEnd),
+            }, adminToken);
             showMessage('✅ Election timer set successfully!', 'success');
+            await loadSettings();
+            await loadRegistrationSettings();
         } catch (err) {
             showMessage(`❌ ${err.message || 'Failed to set timer'}`, 'error');
         }
         setLoading(false);
+    };
+
+    const saveRegistrationDeadlines = async () => {
+        if (!voterRegistrationEnd || !candidateRegistrationEnd) {
+            showMessage('Set both registration closing dates and times.', 'error');
+            return;
+        }
+        setLoading(true);
+        try {
+            await api.setRegistrationSettings({
+                voter_registration_end: dateTimeToIso(voterRegistrationEnd),
+                candidate_registration_end: dateTimeToIso(candidateRegistrationEnd),
+            }, adminToken);
+            await loadRegistrationSettings();
+            showMessage('Registration deadlines saved.', 'success');
+        } catch (error) {
+            showMessage(error.message || 'Could not save registration deadlines.', 'error');
+        } finally {
+            setLoading(false);
+        }
     };
 
     // ===== Refresh Results =====
@@ -423,7 +527,7 @@ export default function AdminPage() {
                                         <button
                                             className="btn btn-secondary"
                                             onClick={() => setShowVoterCamera(true)}
-                                            disabled={loading}
+                                            disabled={loading || !voterRegistrationOpen}
                                         >
                                             📷 Open Camera
                                         </button>
@@ -459,13 +563,18 @@ export default function AdminPage() {
                         <p className="card-subtitle">
                             During registration, the voter must complete the device passkey prompt. The device may use a fingerprint, face unlock, or its configured screen lock.
                         </p>
+                        <p className={`registration-status ${voterRegistrationOpen ? 'open' : 'closed'}`}>
+                            {voterRegistrationOpen
+                                ? `Voter registration closes ${asUtcDate(registrationSettings.voter_registration_end).toLocaleString()}.`
+                                : 'Voter registration is closed. Set a future deadline in the Timer tab.'}
+                        </p>
 
                         <button
                             className="btn btn-success"
                             onClick={registerVoter}
-                            disabled={loading || !facePreview || !voterName.trim()}
+                            disabled={loading || !voterRegistrationOpen || !facePreview || !voterName.trim()}
                         >
-                            {loading ? '⏳ Registering...' : '✅ Register Voter'}
+                            {loading ? '⏳ Registering...' : voterRegistrationOpen ? '✅ Register Voter' : 'Registration Closed'}
                         </button>
                     </div>
 
@@ -497,13 +606,23 @@ export default function AdminPage() {
                                                 </div>
                                             )}
                                         </div>
-                                        <button
-                                            className="btn btn-secondary credential-toggle"
-                                            onClick={() => toggleVoterDetails(v.id)}
-                                            aria-expanded={expandedVoterId === v.id}
-                                        >
-                                            {expandedVoterId === v.id ? 'Hide credentials' : 'View ID & PIN'}
-                                        </button>
+                                        <div className="record-actions">
+                                            <button
+                                                className="btn btn-secondary credential-toggle"
+                                                onClick={() => toggleVoterDetails(v.id)}
+                                                aria-expanded={expandedVoterId === v.id}
+                                            >
+                                                {expandedVoterId === v.id ? 'Hide credentials' : 'View ID & PIN'}
+                                            </button>
+                                            <button
+                                                className="btn btn-danger credential-toggle"
+                                                onClick={() => deleteVoter(v)}
+                                                disabled={loading || !voterRegistrationOpen || v.has_voted}
+                                                title={v.has_voted ? 'Voters with recorded votes cannot be deleted' : ''}
+                                            >
+                                                Delete
+                                            </button>
+                                        </div>
                                     </div>
                                 ))
                             )}
@@ -567,7 +686,7 @@ export default function AdminPage() {
                                     <button
                                         className="btn btn-secondary"
                                         onClick={handleCandidateImageUpload}
-                                        disabled={loading}
+                                        disabled={loading || !candidateRegistrationOpen}
                                     >
                                         📤 Upload Image
                                     </button>
@@ -586,10 +705,15 @@ export default function AdminPage() {
                         <button
                             className="btn btn-success"
                             onClick={registerCandidate}
-                            disabled={loading || !candidateName.trim() || !candidateRole.trim()}
+                            disabled={loading || !candidateRegistrationOpen || !candidateName.trim() || !candidateRole.trim()}
                         >
-                            {loading ? '⏳ Adding...' : '➕ Add Candidate'}
+                            {loading ? '⏳ Adding...' : candidateRegistrationOpen ? '➕ Add Candidate' : 'Registration Closed'}
                         </button>
+                        <p className={`registration-status ${candidateRegistrationOpen ? 'open' : 'closed'}`}>
+                            {candidateRegistrationOpen
+                                ? `Candidate registration closes ${asUtcDate(registrationSettings.candidate_registration_end).toLocaleString()}.`
+                                : 'Candidate registration is closed. Set a future deadline in the Timer tab.'}
+                        </p>
                     </div>
 
                     <div className="card">
@@ -616,7 +740,17 @@ export default function AdminPage() {
                                             )}
                                             <span className="name">{c.name}</span>
                                         </div>
-                                        <span className="meta">{c.role}</span>
+                                        <div className="record-actions">
+                                            <span className="meta">{c.role}</span>
+                                            <button
+                                                className="btn btn-danger credential-toggle"
+                                                onClick={() => deleteCandidate(c)}
+                                                disabled={loading || !candidateRegistrationOpen || c.has_votes}
+                                                title={c.has_votes ? 'Candidates with recorded votes cannot be deleted' : ''}
+                                            >
+                                                Delete
+                                            </button>
+                                        </div>
                                     </div>
                                 ))
                             )}
@@ -627,44 +761,96 @@ export default function AdminPage() {
 
             {/* ===== TAB: TIMER ===== */}
             {activeTab === 'timer' && (
-                <div className="card">
-                    <div className="card-header">
-                        <span className="card-icon">⏰</span>
-                        <h2>Set Election Timer</h2>
-                    </div>
-                    <p className="card-subtitle">
-                        Set the start and end time for the election. Voting will only be allowed during this period.
-                    </p>
-                    <div className="form-row">
-                        <div className="form-group">
-                            <label htmlFor="timer-start">Start Date &amp; Time</label>
-                            <input
-                                id="timer-start"
-                                type="datetime-local"
-                                value={timerStart}
-                                onChange={(e) => setTimerStart(e.target.value)}
-                                disabled={loading}
-                            />
+                <>
+                    <div className="card">
+                        <div className="card-header">
+                            <span className="card-icon">⏰</span>
+                            <h2>Set Election Timer</h2>
                         </div>
-                        <div className="form-group">
-                            <label htmlFor="timer-end">End Date &amp; Time</label>
-                            <input
-                                id="timer-end"
-                                type="datetime-local"
-                                value={timerEnd}
-                                onChange={(e) => setTimerEnd(e.target.value)}
-                                disabled={loading}
-                            />
+                        <p className="card-subtitle">
+                            Set the start and end time for the election. Voting will only be allowed during this period.
+                        </p>
+                        <div className="form-row">
+                            <div className="form-group">
+                                <label htmlFor="timer-start">Start Date &amp; Time</label>
+                                <input
+                                    id="timer-start"
+                                    type="datetime-local"
+                                    value={timerStart}
+                                    onChange={(e) => setTimerStart(e.target.value)}
+                                    disabled={loading}
+                                />
+                            </div>
+                            <div className="form-group">
+                                <label htmlFor="timer-end">End Date &amp; Time</label>
+                                <input
+                                    id="timer-end"
+                                    type="datetime-local"
+                                    value={timerEnd}
+                                    onChange={(e) => setTimerEnd(e.target.value)}
+                                    disabled={loading}
+                                />
+                            </div>
                         </div>
+                        <button
+                            className="btn btn-success"
+                            onClick={setTimer}
+                            disabled={loading || !timerStart || !timerEnd}
+                        >
+                            {loading ? '⏳ Setting...' : '✅ Set Election Timer'}
+                        </button>
                     </div>
-                    <button
-                        className="btn btn-success"
-                        onClick={setTimer}
-                        disabled={loading || !timerStart || !timerEnd}
-                    >
-                        {loading ? '⏳ Setting...' : '✅ Set Election Timer'}
-                    </button>
-                </div>
+
+                    <div className="card">
+                        <div className="card-header">
+                            <span className="card-icon">🗓️</span>
+                            <h2>Registration Deadlines</h2>
+                        </div>
+                        <p className="card-subtitle">
+                            Set separate closing dates for voter and candidate registration. Registration and manual deletion lock when each deadline passes.
+                        </p>
+                        <div className="form-row">
+                            <div className="form-group">
+                                <label htmlFor="voter-registration-end">Voter registration closes</label>
+                                <input
+                                    id="voter-registration-end"
+                                    type="datetime-local"
+                                    value={voterRegistrationEnd}
+                                    onChange={(e) => setVoterRegistrationEnd(e.target.value)}
+                                    disabled={loading || Boolean(registrationSettings?.voter_registration_end && !voterRegistrationOpen)}
+                                />
+                            </div>
+                            <div className="form-group">
+                                <label htmlFor="candidate-registration-end">Candidate registration closes</label>
+                                <input
+                                    id="candidate-registration-end"
+                                    type="datetime-local"
+                                    value={candidateRegistrationEnd}
+                                    onChange={(e) => setCandidateRegistrationEnd(e.target.value)}
+                                    disabled={loading || Boolean(registrationSettings?.candidate_registration_end && !candidateRegistrationOpen)}
+                                />
+                            </div>
+                        </div>
+                        <button
+                            className="btn btn-success"
+                            onClick={saveRegistrationDeadlines}
+                            disabled={loading || !voterRegistrationEnd || !candidateRegistrationEnd
+                                || Boolean(
+                                    registrationSettings?.voter_registration_end && !voterRegistrationOpen
+                                    && registrationSettings?.candidate_registration_end && !candidateRegistrationOpen
+                                )}
+                        >
+                            {loading ? '⏳ Saving...' : 'Save registration deadlines'}
+                        </button>
+                        <p className="registration-retention-note">
+                            Voter and candidate registrations are automatically removed 14 days after the election ends. Vote and audit records are retained.
+                            {registrationSettings?.cleanup_at && (
+                                <> Scheduled for {asUtcDate(registrationSettings.cleanup_at).toLocaleString()}.</>
+                            )}
+                            {registrationSettings?.cleanup_completed_at && ' Registration cleanup has completed.'}
+                        </p>
+                    </div>
+                </>
             )}
 
             {/* ===== TAB: RESULTS ===== */}

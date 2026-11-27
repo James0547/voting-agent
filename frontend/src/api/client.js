@@ -59,6 +59,10 @@ export const api = {
         `${API_BASE}/admin/voters/${id}`,
         authenticatedOptions(token)
     ),
+    deleteVoter: (id, token) => fetchJSON(
+        `${API_BASE}/admin/voters/${id}`,
+        authenticatedOptions(token, { method: 'DELETE' })
+    ),
     registerCandidate: (data, token) => fetchJSON(`${API_BASE}/admin/candidate`, authenticatedOptions(token, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -68,6 +72,18 @@ export const api = {
     getAdminCandidates: (token) => fetchJSON(
         `${API_BASE}/admin/candidates`,
         authenticatedOptions(token)
+    ),
+    getRegistrationSettings: (token) => fetchJSON(
+        `${API_BASE}/admin/registration-settings`,
+        authenticatedOptions(token)
+    ),
+    setRegistrationSettings: (data, token) => fetchJSON(
+        `${API_BASE}/admin/registration-settings`,
+        authenticatedOptions(token, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(data)
+        })
     ),
     deleteCandidate: (id, token) => fetchJSON(`${API_BASE}/admin/candidates/${id}`, authenticatedOptions(token, {
         method: 'DELETE'
