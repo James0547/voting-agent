@@ -1,7 +1,6 @@
 // src/components/AdminPage.jsx
 import React, { useState, useEffect } from 'react';
 import { api } from '../api/client';
-import { createPlatformPasskey, getPasskeyErrorMessage } from '../api/passkeys';
 import ResultsTable from './ResultsTable';
 import CameraCapture from './CameraCapture';
 
@@ -29,15 +28,13 @@ export default function AdminPage() {
     const [results, setResults] = useState([]);
     const [loading, setLoading] = useState(false);
     const [message, setMessage] = useState({ text: '', type: '' });
-    const [expandedVoterId, setExpandedVoterId] = useState(null);
-    const [voterDetails, setVoterDetails] = useState(null);
+
+    // Admin auth
     const [adminToken, setAdminToken] = useState(null);
     const [adminUsername, setAdminUsername] = useState('adminvote');
     const [adminPassword, setAdminPassword] = useState('');
     const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
     const [checkingAdminSession, setCheckingAdminSession] = useState(true);
-    const [registrationSettings, setRegistrationSettings] = useState(null);
-    const [currentTime, setCurrentTime] = useState(Date.now());
 
     // Voter form
     const [voterName, setVoterName] = useState('');
@@ -57,6 +54,9 @@ export default function AdminPage() {
     const [voterRegistrationEnd, setVoterRegistrationEnd] = useState('');
     const [candidateRegistrationEnd, setCandidateRegistrationEnd] = useState('');
 
+    const [registrationSettings, setRegistrationSettings] = useState(null);
+    const [currentTime, setCurrentTime] = useState(Date.now());
+
     const voterRegistrationOpen = Boolean(
         registrationSettings?.voter_registration_end
         && new Date(registrationSettings.voter_registration_end).getTime() > currentTime
@@ -66,11 +66,13 @@ export default function AdminPage() {
         && new Date(registrationSettings.candidate_registration_end).getTime() > currentTime
     );
 
+    // Refresh "now" every 30s so deadline checks stay accurate
     useEffect(() => {
         const interval = setInterval(() => setCurrentTime(Date.now()), 30000);
         return () => clearInterval(interval);
     }, []);
 
+    // Restore session from sessionStorage
     useEffect(() => {
         const storedToken = sessionStorage.getItem('adminSessionToken');
         if (!storedToken) {
@@ -86,6 +88,7 @@ export default function AdminPage() {
             .finally(() => setCheckingAdminSession(false));
     }, []);
 
+    // Load data once authenticated
     useEffect(() => {
         if (!isAdminAuthenticated) return;
         loadVoters();
@@ -93,6 +96,7 @@ export default function AdminPage() {
         loadResults();
         loadSettings();
         loadRegistrationSettings();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [isAdminAuthenticated]);
 
     const loadVoters = async () => {
@@ -148,7 +152,7 @@ export default function AdminPage() {
 
     const showMessage = (text, type = 'success') => {
         setMessage({ text, type });
-        setTimeout(() => setMessage({ text: '', type: '' }), 6000);
+        setTimeout(() => setMessage({ text: '', type: '' }), 8000);
     };
 
     const loginAdmin = async (event) => {
@@ -175,14 +179,12 @@ export default function AdminPage() {
         sessionStorage.removeItem('adminSessionToken');
         setAdminToken(null);
         setIsAdminAuthenticated(false);
-        setExpandedVoterId(null);
-        setVoterDetails(null);
         setVoters([]);
         setCandidates([]);
         setResults([]);
     };
 
-    // ===== Voter camera capture =====
+    // Voter camera capture
     const handleVoterCameraCapture = (dataUrl) => {
         setFaceImage(dataUrl);
         setFacePreview(dataUrl);
@@ -196,66 +198,59 @@ export default function AdminPage() {
         setShowVoterCamera(false);
     };
 
-    // ===== Register Voter and enroll a device passkey =====
+    // Register voter (PIN + face; no passkey)
     const registerVoter = async () => {
-        if (!voterName.trim()) {
-            showMessage('Please enter a voter name.', 'error');
-            return;
-        }
-        if (!faceImage) {
-            showMessage('Please capture the voter face.', 'error');
-            return;
-        }
+        if (!voterName.trim()) { showMessage('Enter voter name.', 'error'); return; }
+        if (!faceImage) { showMessage('Capture voter face.', 'error'); return; }
 
         setLoading(true);
         try {
-            const passkeyOptions = await api.getVoterPasskeyOptions(voterName.trim(), adminToken);
-            const passkeyResponse = await createPlatformPasskey(passkeyOptions.options);
-
             const result = await api.registerVoter({
                 name: voterName.trim(),
                 face_image: faceImage,
-                registration_id: passkeyOptions.registration_id,
-                passkey_response: passkeyResponse,
             }, adminToken);
 
-            showMessage(
-                `Voter ${result.status}. ID: ${result.voter_id} | PIN: ${result.voter_pin}. Keep these credentials private.`,
-                'success'
-            );
+            const summary =
+                `Voter registered.\n\nID: ${result.voter_id}\nPIN: ${result.voter_pin}\n\n` +
+                `⚠️ Write this PIN down NOW — it cannot be recovered.`;
+
+            // Show in-page + confirm() to force a copy opportunity
+            showMessage(`✅ Registered. ID: ${result.voter_id} | PIN: ${result.voter_pin}`, 'success');
+            // eslint-disable-next-line no-alert
+            window.alert(summary);
+
             setVoterName('');
             setFaceImage(null);
             setFacePreview(null);
             await loadVoters();
         } catch (err) {
-            showMessage(`❌ ${getPasskeyErrorMessage(err)}`, 'error');
+            showMessage(`❌ ${err.message}`, 'error');
+        } finally {
+            setLoading(false);
         }
-        setLoading(false);
     };
 
-    const toggleVoterDetails = async (voterId) => {
-        if (expandedVoterId === voterId) {
-            setExpandedVoterId(null);
-            setVoterDetails(null);
-            return;
-        }
+    const unlockVoter = async (voter) => {
+        if (!voter.locked) return;
+        if (!window.confirm(`Unlock ${voter.name} (${voter.id})? Failed attempts will be reset.`)) return;
+        setLoading(true);
         try {
-            const details = await api.getVoter(voterId, adminToken);
-            setVoterDetails(details);
-            setExpandedVoterId(voterId);
+            await api.unlockVoter(voter.id, adminToken);
+            await loadVoters();
+            showMessage(`${voter.name} has been unlocked.`, 'success');
         } catch (err) {
-            showMessage(`Unable to load voter credentials: ${err.message}`, 'error');
+            showMessage(err.message || 'Could not unlock voter.', 'error');
+        } finally {
+            setLoading(false);
         }
     };
 
     const deleteVoter = async (voter) => {
         if (!voterRegistrationOpen || voter.has_voted) return;
-        if (!window.confirm(`Delete voter ${voter.name} (${voter.id}) and their registration details?`)) return;
+        if (!window.confirm(`Delete voter ${voter.name} (${voter.id})?`)) return;
         setLoading(true);
         try {
             await api.deleteVoter(voter.id, adminToken);
-            setExpandedVoterId(null);
-            setVoterDetails(null);
             await loadVoters();
             showMessage(`Voter ${voter.name} was deleted.`, 'success');
         } catch (error) {
@@ -287,7 +282,7 @@ export default function AdminPage() {
         window.print();
     };
 
-    // ===== Candidate image upload (file — kept as-is) =====
+    // Candidate image upload (file — unchanged)
     const handleCandidateImageUpload = () => {
         const fileInput = document.createElement('input');
         fileInput.type = 'file';
@@ -315,25 +310,17 @@ export default function AdminPage() {
         setCandidatePreview(null);
     };
 
-    // ===== Register Candidate =====
     const registerCandidate = async () => {
-        if (!candidateName.trim()) {
-            showMessage('Please enter a candidate name.', 'error');
-            return;
-        }
-        if (!candidateRole.trim()) {
-            showMessage('Please enter a role/position.', 'error');
-            return;
-        }
-
+        if (!candidateName.trim()) { showMessage('Enter a candidate name.', 'error'); return; }
+        if (!candidateRole.trim()) { showMessage('Enter a role/position.', 'error'); return; }
         setLoading(true);
         try {
             await api.registerCandidate({
                 name: candidateName.trim(),
                 role: candidateRole.trim(),
-                image: candidateImage || ''
+                image: candidateImage || '',
             }, adminToken);
-            showMessage(`✅ Candidate "${candidateName}" added for "${candidateRole}"!`, 'success');
+            showMessage(`✅ Candidate "${candidateName}" added.`, 'success');
             setCandidateName('');
             setCandidateRole('');
             setCandidateImage(null);
@@ -341,29 +328,27 @@ export default function AdminPage() {
             await loadCandidates();
         } catch (err) {
             showMessage(`❌ ${err.message || 'Failed to add candidate'}`, 'error');
+        } finally {
+            setLoading(false);
         }
-        setLoading(false);
     };
 
-    // ===== Set Timer =====
     const setTimer = async () => {
-        if (!timerStart || !timerEnd) {
-            showMessage('Please select both start and end times.', 'error');
-            return;
-        }
+        if (!timerStart || !timerEnd) { showMessage('Select both start and end times.', 'error'); return; }
         setLoading(true);
         try {
             await api.setSettings({
                 start: dateTimeToIso(timerStart),
                 end: dateTimeToIso(timerEnd),
             }, adminToken);
-            showMessage('✅ Election timer set successfully!', 'success');
+            showMessage('✅ Election timer set successfully.', 'success');
             await loadSettings();
             await loadRegistrationSettings();
         } catch (err) {
             showMessage(`❌ ${err.message || 'Failed to set timer'}`, 'error');
+        } finally {
+            setLoading(false);
         }
-        setLoading(false);
     };
 
     const saveRegistrationDeadlines = async () => {
@@ -386,16 +371,16 @@ export default function AdminPage() {
         }
     };
 
-    // ===== Refresh Results =====
     const refreshResults = async () => {
         setLoading(true);
         try {
             await loadResults();
-            showMessage('✅ Results refreshed!', 'success');
+            showMessage('✅ Results refreshed.', 'success');
         } catch {
-            showMessage('❌ Failed to fetch results', 'error');
+            showMessage('❌ Failed to fetch results.', 'error');
+        } finally {
+            setLoading(false);
         }
-        setLoading(false);
     };
 
     if (checkingAdminSession) {
@@ -410,7 +395,7 @@ export default function AdminPage() {
                     <h2>Administrator Sign In</h2>
                 </div>
                 <p className="card-subtitle">
-                    Sign in to manage voters, candidates, election settings, and voter credentials.
+                    Sign in to manage voters, candidates, and election settings.
                 </p>
                 <form onSubmit={loginAdmin}>
                     <div className="form-group">
@@ -464,7 +449,6 @@ export default function AdminPage() {
                 </button>
             </div>
 
-            {/* Admin Tabs */}
             <div className="admin-tabs">
                 <button
                     className={`tab-btn ${activeTab === 'voters' ? 'active' : ''}`}
@@ -492,14 +476,13 @@ export default function AdminPage() {
                 </button>
             </div>
 
-            {/* Message */}
             {message.text && (
                 <div className={`result-message ${message.type}`} style={{ display: 'block' }}>
                     {message.text}
                 </div>
             )}
 
-            {/* ===== TAB: VOTERS ===== */}
+            {/* ===== VOTERS ===== */}
             {activeTab === 'voters' && (
                 <>
                     <div className="card">
@@ -519,7 +502,6 @@ export default function AdminPage() {
                                     disabled={loading}
                                 />
                             </div>
-
                             <div className="form-group">
                                 <label>Face Capture (Required)</label>
                                 <div className="face-capture-area">
@@ -554,14 +536,14 @@ export default function AdminPage() {
                                     )}
                                     {!facePreview && !showVoterCamera && (
                                         <p className="text-muted" style={{ fontSize: '0.85rem', marginTop: '8px' }}>
-                                            Capture a clear photo of the voter's face
+                                            Capture a clear photo of the voter's face.
                                         </p>
                                     )}
                                 </div>
                             </div>
                         </div>
                         <p className="card-subtitle">
-                            During registration, the voter must complete the device passkey prompt. The device may use a fingerprint, face unlock, or its configured screen lock.
+                            On registration, a one-time PIN is generated. The voter will use their ID + PIN and a live face check to vote.
                         </p>
                         <p className={`registration-status ${voterRegistrationOpen ? 'open' : 'closed'}`}>
                             {voterRegistrationOpen
@@ -592,40 +574,39 @@ export default function AdminPage() {
                         <div className="data-list">
                             {voters.length === 0 ? (
                                 <p className="text-muted">No voters registered yet.</p>
-                            ) : (
-                                voters.map(v => (
-                                    <div key={v.id} className="data-item">
-                                        <div>
-                                            <span className="name">{v.name}</span>
-                                            {expandedVoterId === v.id && voterDetails && (
-                                                <div className="voter-credentials">
-                                                    <span>Voter ID: <strong>{voterDetails.id}</strong></span>
-                                                    <span>PIN: <strong>{voterDetails.voter_pin}</strong></span>
-                                                    <span>{voterDetails.has_voted ? 'Already voted' : 'Not yet voted'}</span>
-                                                    <span>{voterDetails.fingerprint_enrolled ? 'Device passkey enrolled' : 'No device passkey'}</span>
-                                                </div>
-                                            )}
-                                        </div>
-                                        <div className="record-actions">
-                                            <button
-                                                className="btn btn-secondary credential-toggle"
-                                                onClick={() => toggleVoterDetails(v.id)}
-                                                aria-expanded={expandedVoterId === v.id}
-                                            >
-                                                {expandedVoterId === v.id ? 'Hide credentials' : 'View ID & PIN'}
-                                            </button>
-                                            <button
-                                                className="btn btn-danger credential-toggle"
-                                                onClick={() => deleteVoter(v)}
-                                                disabled={loading || !voterRegistrationOpen || v.has_voted}
-                                                title={v.has_voted ? 'Voters with recorded votes cannot be deleted' : ''}
-                                            >
-                                                Delete
-                                            </button>
-                                        </div>
+                            ) : voters.map(v => (
+                                <div key={v.id} className="data-item">
+                                    <div>
+                                        <span className="name">{v.name}</span>
+                                        {v.has_voted && (
+                                            <span className="meta" style={{ marginLeft: 8 }}>✅ Voted</span>
+                                        )}
+                                        {v.locked && (
+                                            <span className="meta" style={{ marginLeft: 8, color: '#c53030' }}>
+                                                🔒 Locked
+                                            </span>
+                                        )}
                                     </div>
-                                ))
-                            )}
+                                    <div className="record-actions">
+                                        <button
+                                            className="btn btn-secondary credential-toggle"
+                                            onClick={() => unlockVoter(v)}
+                                            disabled={loading || !v.locked}
+                                            title={v.locked ? 'Unlock account' : 'Not locked'}
+                                        >
+                                            {v.locked ? '🔓 Unlock' : 'Unlocked'}
+                                        </button>
+                                        <button
+                                            className="btn btn-danger credential-toggle"
+                                            onClick={() => deleteVoter(v)}
+                                            disabled={loading || !voterRegistrationOpen || v.has_voted}
+                                            title={v.has_voted ? 'Voters with recorded votes cannot be deleted' : ''}
+                                        >
+                                            Delete
+                                        </button>
+                                    </div>
+                                </div>
+                            ))}
                         </div>
                     </div>
                     <div className="voter-print-sheet" aria-hidden="true">
@@ -634,7 +615,7 @@ export default function AdminPage() {
                 </>
             )}
 
-            {/* ===== TAB: CANDIDATES ===== */}
+            {/* ===== CANDIDATES ===== */}
             {activeTab === 'candidates' && (
                 <>
                     <div className="card">
@@ -696,7 +677,7 @@ export default function AdminPage() {
                                 </div>
                                 {!candidatePreview && (
                                     <p className="text-muted" style={{ fontSize: '0.85rem', marginTop: '8px' }}>
-                                        Upload a photo for the candidate (optional)
+                                        Upload a photo for the candidate (optional).
                                     </p>
                                 )}
                             </div>
@@ -721,45 +702,43 @@ export default function AdminPage() {
                         <div className="data-list">
                             {candidates.length === 0 ? (
                                 <p className="text-muted">No candidates registered yet.</p>
-                            ) : (
-                                candidates.map(c => (
-                                    <div key={c.id} className="data-item">
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                                            {c.image_url && (
-                                                <img
-                                                    src={c.image_url}
-                                                    alt={c.name}
-                                                    style={{
-                                                        width: '40px',
-                                                        height: '40px',
-                                                        borderRadius: '50%',
-                                                        objectFit: 'cover',
-                                                        background: '#e2e8f0'
-                                                    }}
-                                                />
-                                            )}
-                                            <span className="name">{c.name}</span>
-                                        </div>
-                                        <div className="record-actions">
-                                            <span className="meta">{c.role}</span>
-                                            <button
-                                                className="btn btn-danger credential-toggle"
-                                                onClick={() => deleteCandidate(c)}
-                                                disabled={loading || !candidateRegistrationOpen || c.has_votes}
-                                                title={c.has_votes ? 'Candidates with recorded votes cannot be deleted' : ''}
-                                            >
-                                                Delete
-                                            </button>
-                                        </div>
+                            ) : candidates.map(c => (
+                                <div key={c.id} className="data-item">
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                                        {c.image_url && (
+                                            <img
+                                                src={c.image_url}
+                                                alt={c.name}
+                                                style={{
+                                                    width: '40px',
+                                                    height: '40px',
+                                                    borderRadius: '50%',
+                                                    objectFit: 'cover',
+                                                    background: '#e2e8f0',
+                                                }}
+                                            />
+                                        )}
+                                        <span className="name">{c.name}</span>
                                     </div>
-                                ))
-                            )}
+                                    <div className="record-actions">
+                                        <span className="meta">{c.role}</span>
+                                        <button
+                                            className="btn btn-danger credential-toggle"
+                                            onClick={() => deleteCandidate(c)}
+                                            disabled={loading || !candidateRegistrationOpen || c.has_votes}
+                                            title={c.has_votes ? 'Candidates with recorded votes cannot be deleted' : ''}
+                                        >
+                                            Delete
+                                        </button>
+                                    </div>
+                                </div>
+                            ))}
                         </div>
                     </div>
                 </>
             )}
 
-            {/* ===== TAB: TIMER ===== */}
+            {/* ===== TIMER ===== */}
             {activeTab === 'timer' && (
                 <>
                     <div className="card">
@@ -807,7 +786,7 @@ export default function AdminPage() {
                             <h2>Registration Deadlines</h2>
                         </div>
                         <p className="card-subtitle">
-                            Set separate closing dates for voter and candidate registration. Registration and manual deletion lock when each deadline passes.
+                            Set separate closing dates for voter and candidate registration. Registration locks when the deadline passes.
                         </p>
                         <div className="form-row">
                             <div className="form-group">
@@ -834,26 +813,18 @@ export default function AdminPage() {
                         <button
                             className="btn btn-success"
                             onClick={saveRegistrationDeadlines}
-                            disabled={loading || !voterRegistrationEnd || !candidateRegistrationEnd
-                                || Boolean(
-                                    registrationSettings?.voter_registration_end && !voterRegistrationOpen
-                                    && registrationSettings?.candidate_registration_end && !candidateRegistrationOpen
-                                )}
+                            disabled={loading || !voterRegistrationEnd || !candidateRegistrationEnd}
                         >
                             {loading ? '⏳ Saving...' : 'Save registration deadlines'}
                         </button>
                         <p className="registration-retention-note">
                             Voter and candidate registrations are automatically removed 14 days after the election ends. Vote and audit records are retained.
-                            {registrationSettings?.cleanup_at && (
-                                <> Scheduled for {asUtcDate(registrationSettings.cleanup_at).toLocaleString()}.</>
-                            )}
-                            {registrationSettings?.cleanup_completed_at && ' Registration cleanup has completed.'}
                         </p>
                     </div>
                 </>
             )}
 
-            {/* ===== TAB: RESULTS ===== */}
+            {/* ===== RESULTS ===== */}
             {activeTab === 'results' && (
                 <div className="card">
                     <div className="card-header">
@@ -869,7 +840,6 @@ export default function AdminPage() {
                             {loading ? '⏳ Loading...' : '🔄 Refresh Results'}
                         </button>
                     </div>
-
                     <ResultsTable
                         results={results}
                         totalBallots={results.reduce((sum, r) => sum + r.votes, 0)}

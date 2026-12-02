@@ -5,104 +5,99 @@ const API_BASE = import.meta.env.VITE_API_URL
 
 async function fetchJSON(url, options = {}) {
     const response = await fetch(url, options);
+    if (response.status === 401) {
+        // Auto-logout on expired admin session
+        sessionStorage.removeItem('adminSessionToken');
+        if (window.location.pathname.startsWith('/admin')) {
+            window.location.reload();
+        }
+        throw new Error('Session expired. Please sign in again.');
+    }
     if (!response.ok) {
-        let errorMessage = `HTTP ${response.status}`;
+        let msg = `HTTP ${response.status}`;
         try {
             const data = await response.json();
-            errorMessage = data.detail || data.message || errorMessage;
-        } catch {
-            errorMessage = response.statusText || errorMessage;
-        }
-        throw new Error(errorMessage);
+            msg = data.detail || data.message || msg;
+        } catch { msg = response.statusText || msg; }
+        throw new Error(msg);
     }
     return response.json();
 }
 
-function authenticatedOptions(token, options = {}) {
-    return {
-        ...options,
-        headers: {
-            ...options.headers,
-            Authorization: `Bearer ${token}`,
-        },
-    };
+function authHeaders(token) {
+    return token ? { 'Authorization': `Bearer ${token}` } : {};
 }
 
 export const api = {
+    // Admin
+    loginAdmin: (creds) => fetchJSON(`${API_BASE}/admin/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(creds),
+    }),
+    verifyAdminSession: (token) => fetchJSON(`${API_BASE}/admin/session`, {
+        headers: authHeaders(token),
+    }),
+
+    // Settings
     getSettings: () => fetchJSON(`${API_BASE}/settings`),
-    loginAdmin: (data) => fetchJSON(`${API_BASE}/admin/login`, {
+    setSettings: (data, token) => fetchJSON(`${API_BASE}/admin/settings`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
+        headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+        body: JSON.stringify(data),
     }),
-    verifyAdminSession: (token) => fetchJSON(
-        `${API_BASE}/admin/session`,
-        authenticatedOptions(token)
-    ),
-    setSettings: (data, token) => fetchJSON(`${API_BASE}/admin/settings`, authenticatedOptions(token, {
+    getRegistrationSettings: (token) => fetchJSON(`${API_BASE}/admin/registration-settings`, {
+        headers: authHeaders(token),
+    }),
+    setRegistrationSettings: (data, token) => fetchJSON(`${API_BASE}/admin/registration-settings`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
-    })),
-    registerVoter: (data, token) => fetchJSON(`${API_BASE}/admin/voter`, authenticatedOptions(token, {
+        headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+        body: JSON.stringify(data),
+    }),
+
+    // Voters
+    registerVoter: (data, token) => fetchJSON(`${API_BASE}/admin/voter`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
-    })),
-    getVoterPasskeyOptions: (name, token) => fetchJSON(`${API_BASE}/admin/voter/passkey-options`, authenticatedOptions(token, {
+        headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+        body: JSON.stringify(data),
+    }),
+    getVoters: (token) => fetchJSON(`${API_BASE}/admin/voters`, { headers: authHeaders(token) }),
+    getVoter: (id, token) => fetchJSON(`${API_BASE}/admin/voters/${id}`, { headers: authHeaders(token) }),
+    deleteVoter: (id, token) => fetchJSON(`${API_BASE}/admin/voters/${id}`, {
+        method: 'DELETE', headers: authHeaders(token),
+    }),
+    unlockVoter: (id, token) => fetchJSON(`${API_BASE}/admin/voters/${id}/unlock`, {
+        method: 'POST', headers: authHeaders(token),
+    }),
+
+    // Candidates
+    registerCandidate: (data, token) => fetchJSON(`${API_BASE}/admin/candidate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name })
-    })),
-    getVoters: (token) => fetchJSON(`${API_BASE}/admin/voters`, authenticatedOptions(token)),
-    getVoter: (id, token) => fetchJSON(
-        `${API_BASE}/admin/voters/${id}`,
-        authenticatedOptions(token)
-    ),
-    deleteVoter: (id, token) => fetchJSON(
-        `${API_BASE}/admin/voters/${id}`,
-        authenticatedOptions(token, { method: 'DELETE' })
-    ),
-    registerCandidate: (data, token) => fetchJSON(`${API_BASE}/admin/candidate`, authenticatedOptions(token, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
-    })),
+        headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+        body: JSON.stringify(data),
+    }),
+    getAdminCandidates: (token) => fetchJSON(`${API_BASE}/admin/candidates`, { headers: authHeaders(token) }),
     getCandidates: () => fetchJSON(`${API_BASE}/candidates`),
-    getAdminCandidates: (token) => fetchJSON(
-        `${API_BASE}/admin/candidates`,
-        authenticatedOptions(token)
-    ),
-    getRegistrationSettings: (token) => fetchJSON(
-        `${API_BASE}/admin/registration-settings`,
-        authenticatedOptions(token)
-    ),
-    setRegistrationSettings: (data, token) => fetchJSON(
-        `${API_BASE}/admin/registration-settings`,
-        authenticatedOptions(token, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(data)
-        })
-    ),
-    deleteCandidate: (id, token) => fetchJSON(`${API_BASE}/admin/candidates/${id}`, authenticatedOptions(token, {
-        method: 'DELETE'
-    })),
-    getPasskeyAuthenticationOptions: (voter_id, voter_pin) => fetchJSON(`${API_BASE}/auth/passkey-options`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ voter_id, voter_pin })
+    deleteCandidate: (id, token) => fetchJSON(`${API_BASE}/admin/candidates/${id}`, {
+        method: 'DELETE', headers: authHeaders(token),
     }),
-    verifyVoter: (data) => fetchJSON(`${API_BASE}/auth/verify`, {
+
+    // Results
+    getResults: (token) => fetchJSON(`${API_BASE}/admin/results`, { headers: authHeaders(token) }),
+
+    // Voter flow
+    verifyPin: (voter_id, voter_pin) => fetchJSON(`${API_BASE}/auth/verify-pin`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
+        body: JSON.stringify({ voter_id, voter_pin }),
+    }),
+    verifyFace: (pin_token, selfie) => fetchJSON(`${API_BASE}/auth/verify-face`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin_token, selfie }),
     }),
     castVote: (data) => fetchJSON(`${API_BASE}/auth/vote`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
+        body: JSON.stringify(data),
     }),
-    getResults: (token) => fetchJSON(`${API_BASE}/admin/results`, authenticatedOptions(token)),
-    getAuditLogs: (token) => fetchJSON(`${API_BASE}/admin/audit`, authenticatedOptions(token)),
 };
