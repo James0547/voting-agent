@@ -46,6 +46,10 @@ Base = declarative_base()
 # ===== Rate Limiter =====
 limiter = Limiter(key_func=get_remote_address)
 
+# ===== Face match tolerances =====
+FACE_DUPLICATE_TOLERANCE = 0.9   # registration: reject near-identical faces
+FACE_VERIFY_TOLERANCE = 0.7      # vote-time: require identity match
+
 # ===== Helper Functions =====
 def generate_voter_id(n: int) -> str:
     return f"VOT-{n:04d}"
@@ -74,7 +78,7 @@ class Voter(Base):
     id = Column(Integer, primary_key=True, index=True)
     voter_id = Column(String, unique=True, index=True, nullable=False)
     full_name = Column(String, nullable=False)
-    face_embedding = Column(Text, nullable=False)   # JSON array of 128 floats
+    face_embedding = Column(Text, nullable=False)   # JSON array of 256 floats (histogram)
     pin_hash = Column(String, nullable=False)       # bcrypt
     failed_pin_attempts = Column(Integer, default=0, nullable=False)
     locked_until = Column(DateTime, nullable=True)
@@ -105,8 +109,6 @@ class ElectionSettings(Base):
     id = Column(Integer, primary_key=True, index=True)
     voting_start = Column(DateTime, nullable=False)
     voting_end = Column(DateTime, nullable=False)
-    require_fingerprint = Column(Boolean, default=True)
-    require_face = Column(Boolean, default=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 class RegistrationSettings(Base):
@@ -208,7 +210,7 @@ def require_admin(request: Request) -> str:
         raise HTTPException(401, "Administrator session is invalid or expired.")
     return username
 
-# ===== Face helpers (real embeddings via face_recognition) =====
+# ===== Face helpers (OpenCV histogram) =====
 def compute_face_embedding(image_b64: str) -> list:
     """
     Detect a single face in the image and return a 256-bin
@@ -268,16 +270,12 @@ def compute_face_embedding(image_b64: str) -> list:
     return hist.tolist()
 
 
-def face_matches(stored: list, candidate: list, tolerance: float = 0.7) -> bool:
+def face_matches(stored: list, candidate: list, tolerance: float = FACE_VERIFY_TOLERANCE) -> bool:
     """
     Compare two normalized histograms via correlation.
 
     Returns True if the correlation score is >= tolerance.
     Score range: -1.0 (opposite) to 1.0 (identical).
-
-    Recommended tolerances:
-      - Vote-time identity check: 0.7
-      - Registration duplicate check: 0.9
     """
     try:
         a = np.array(stored, dtype=np.float32)
@@ -382,7 +380,6 @@ def _run_cleanup():
             db.flush()
         if rs.cleanup_completed_at:
             return
-        # snapshot
         candidates = db.query(Candidate).all()
         total = db.query(Vote).count()
         results = []
@@ -505,18 +502,16 @@ async def register_voter(request: Request, db: Session = Depends(get_db)):
     if not name or not face_image:
         raise HTTPException(400, "Name and face photo are required.")
 
-    # duplicate face check (same embedding)
     embedding = compute_face_embedding(face_image)
 
-    # check duplicate name
     if db.query(Voter).filter(func.lower(Voter.full_name) == name.lower()).first():
         raise HTTPException(400, f"A voter named '{name}' already exists.")
 
-    # check duplicate face
+    # duplicate face check with strict tolerance
     for existing in db.query(Voter).all():
         try:
             stored = json.loads(existing.face_embedding)
-            if face_matches(stored, embedding, tolerance=0.45):
+            if face_matches(stored, embedding, tolerance=FACE_DUPLICATE_TOLERANCE):
                 raise HTTPException(400, f"This face is already registered to {existing.full_name}.")
         except (json.JSONDecodeError, TypeError):
             continue
@@ -539,7 +534,7 @@ async def register_voter(request: Request, db: Session = Depends(get_db)):
 
     return {
         "voter_id": voter.voter_id,
-        "voter_pin": pin,  # ← ONLY SHOWN ONCE
+        "voter_pin": pin,
         "name": voter.full_name,
         "status": "registered",
         "message": f"Voter registered. ID: {voter.voter_id} — PIN shown once, record it now.",
@@ -673,11 +668,9 @@ async def auth_verify_pin(request: Request, db: Session = Depends(get_db)):
 
     voter = db.query(Voter).filter(Voter.voter_id == voter_id).first()
     if not voter:
-        # Don't reveal whether ID exists
         log_audit("PIN_FAILED_UNKNOWN_ID", voter_id=voter_id, ip=ip, db=db)
         raise HTTPException(403, "Incorrect Voter ID or PIN.")
 
-    # locked?
     if voter.locked_until and voter.locked_until > datetime.utcnow():
         raise HTTPException(403, "Account temporarily locked. Try again later.")
 
@@ -726,7 +719,7 @@ async def auth_verify_face(request: Request, db: Session = Depends(get_db)):
     stored = json.loads(voter.face_embedding)
     live = compute_face_embedding(selfie)
 
-    if not face_matches(stored, live, tolerance=0.5):
+    if not face_matches(stored, live, tolerance=FACE_VERIFY_TOLERANCE):
         log_audit("FACE_MISMATCH", voter_id=voter_id, ip=ip, db=db)
         raise HTTPException(403, "Face does not match the registered voter.")
 
@@ -774,7 +767,6 @@ async def cast_vote(request: Request, db: Session = Depends(get_db)):
     if not candidate:
         raise HTTPException(404, "Candidate not found.")
 
-    # Atomic: flip has_voted + insert anonymous vote
     anonymous_id = secrets.token_urlsafe(24)
     txn = generate_transaction_id()
     db.add(Vote(
